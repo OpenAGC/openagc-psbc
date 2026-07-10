@@ -27,9 +27,96 @@
 #include "radv_shader_info.h"
 #include "radv_aco_shader_info.h"
 #include "radv_pipeline.h"
+#include "radv_descriptor_set.h"
 #include "sid.h"
 
 static const char* VERSION_STR = "0.1.0";
+
+/* Descriptor type sizes for GFX10.3 (no fmask) */
+static uint32_t
+desc_type_size(VkDescriptorType type)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER: return RADV_SAMPLER_DESC_SIZE;
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: return align(32 + RADV_SAMPLER_DESC_SIZE, 32);
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: return 32;
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: return RADV_STORAGE_IMAGE_DESC_SIZE;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: return RADV_BUFFER_DESC_SIZE;
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: return RADV_ACCEL_STRUCT_DESC_SIZE;
+   default: return 16;
+   }
+}
+
+/* Build a minimal radv_shader_layout from NIR descriptor usage.
+ * Scans vulkan_resource_index intrinsics to determine which descriptor sets
+ * and bindings are used, then creates minimal radv_descriptor_set_layout entries.
+ *
+ * Because radv_descriptor_set_layout has a flexible array member (binding[0]),
+ * we allocate extra space for the bindings inline.
+ */
+#define MAX_BINDINGS_PER_SET 64
+static void
+build_shader_layout_from_nir(nir_shader *nir, struct radv_shader_layout *layout)
+{
+   /* Allocate set layouts with room for bindings — must persist until after compilation */
+   typedef struct {
+      struct radv_descriptor_set_layout base;
+      struct radv_descriptor_set_binding_layout bindings[MAX_BINDINGS_PER_SET];
+   } set_layout_with_bindings;
+
+   static set_layout_with_bindings set_layouts[MAX_SETS];
+
+   memset(set_layouts, 0, sizeof(set_layouts));
+   memset(layout, 0, sizeof(*layout));
+
+   /* Scan NIR for vulkan_resource_index to find used descriptor sets/bindings */
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            if (intrin->intrinsic != nir_intrinsic_vulkan_resource_index)
+               continue;
+            unsigned desc_set = nir_intrinsic_desc_set(intrin);
+            unsigned binding = nir_intrinsic_binding(intrin);
+            if (desc_set >= MAX_SETS || binding >= MAX_BINDINGS_PER_SET)
+               continue;
+
+            if (!layout->set[desc_set].layout) {
+               layout->set[desc_set].layout = &set_layouts[desc_set].base;
+               set_layouts[desc_set].base.binding_count = MAX_BINDINGS_PER_SET;
+               if (desc_set + 1 > layout->num_sets)
+                  layout->num_sets = desc_set + 1;
+            }
+
+            struct radv_descriptor_set_binding_layout *bl =
+               &set_layouts[desc_set].bindings[binding];
+            if (bl->type == 0) {
+               /* Default to storage buffer — most common for compute.
+                * Both UBO and SSBO use RADV_BUFFER_DESC_SIZE so this works
+                * for uniform buffers too. */
+               bl->type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+               bl->size = RADV_BUFFER_DESC_SIZE;
+               bl->array_size = 1;
+               bl->offset = set_layouts[desc_set].base.size;
+               set_layouts[desc_set].base.size += bl->size;
+            }
+         }
+      }
+   }
+}
+
+/* Forward declaration from radv_pipeline.c */
+void radv_postprocess_nir(const struct radv_compiler_info *compiler_info,
+                          const struct radv_graphics_state_key *gfx_state,
+                          struct radv_shader_stage *stage);
 
 typedef struct {
 	const char* inputfile;
@@ -568,7 +655,12 @@ int main(int argc, char** argv) {
 	compiler_info.key.cs_wave_size = 32;  /* PS5 CS uses wave32 */
 	compiler_info.key.rt_wave_size = 64;
 	compiler_info.key.family = chipfamily;
+	compiler_info.debug.family = chipfamily;
 	compiler_info.key.load_grid_size_from_user_sgpr = true;
+
+	/* Enable all implemented SPIR-V capabilities */
+	extern const struct spirv_capabilities implemented_capabilities;
+	compiler_info.spirv_caps = implemented_capabilities;
 
 	/* Initialize NIR options for all stages */
 	radv_get_nir_options(&compiler_info);
@@ -609,6 +701,8 @@ int main(int argc, char** argv) {
 	/* Gather info again — outputs_read can be out-of-date */
 	nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 	radv_nir_lower_io(nir);
+	NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+	NIR_PASS(_, nir, nir_opt_dce);
 
 	if (opts.verbose) {
 		puts("=======================");
@@ -620,15 +714,20 @@ int main(int argc, char** argv) {
 	/* Shader info + args + postprocess */
 	radv_nir_shader_info_init(stage.stage, stage.next_stage, &stage.info);
 
-	struct radv_shader_layout layout = {0};
+	/* Build descriptor layout from NIR reflection into stage.layout */
+	build_shader_layout_from_nir(nir, &stage.layout);
+
 	struct radv_graphics_state_key gfx_state = {0};
 	gfx_state.ps.epilog.spi_shader_col_format = V_028714_SPI_SHADER_FP16_ABGR;
 	gfx_state.ps.epilog.color_is_int8 = 0xff;
 	gfx_state.ps.has_epilog = false;
 
+	enum radv_pipeline_type pipeline_type =
+	    (opts.stage == MESA_SHADER_COMPUTE) ? RADV_PIPELINE_COMPUTE : RADV_PIPELINE_GRAPHICS;
+
 	radv_nir_shader_info_pass(
-	    &compiler_info, nir, &layout, &stage.key, &gfx_state,
-	    RADV_PIPELINE_GRAPHICS, false, &stage.info
+	    &compiler_info, nir, &stage.layout, &stage.key, &gfx_state,
+	    pipeline_type, false, &stage.info
 	);
 
 	radv_declare_shader_args(

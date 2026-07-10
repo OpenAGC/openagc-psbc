@@ -23,8 +23,21 @@ src/compiler/nir/nir_opcodes.c
 src/compiler/nir/nir_opcodes.h
 src/compiler/nir/nir_opt_algebraic.c
 src/compiler/spirv/spirv_info.c
+src/compiler/spirv/spirv_info.h
 src/compiler/spirv/vtn_gather_types.c
 src/compiler/spirv/vtn_generator_ids.h
+src/util/format/u_format_gen.h
+src/util/format/u_format_pack.h
+src/util/format/u_format_table.c
+src/util/shader_stats.h
+src/compiler/builtin_types.h
+src/compiler/builtin_types.c
+src/vulkan/util/vk_struct_type_cast.h
+src/amd/common/amd_cp_packets_gfx11.h
+src/amd/common/amd_cp_packets_gfx12.h
+src/amd/common/gfx10_format_table.c
+src/util/format_srgb.c
+src/vulkan/util/vk_enum_defines.h
 
 # Config (generated)
 config.mak

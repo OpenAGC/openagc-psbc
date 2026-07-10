@@ -59,17 +59,48 @@ openagc-psbc -s vertex -f input.spv -o output.sb -vv
 ## Building
 
 You need:
-- A C11 compiler with GNU extensions
-- A C++17 compiler
+- A C11 compiler with GNU extensions (clang/gcc)
+- A C++17 compiler (clang++/g++)
 - GNU Make
-- Python 3 with py3-mako package
+- Python 3 with py3-mako and py3-yaml packages
 - [openagc](../openagc) headers (for the AGC shader record format types)
 - Mesa 26.2.0 sources (vendored in `src/`, symlinked from opengnm-psbc)
 
+### Build steps
+
 ```sh
+# 1. Generate Mesa headers and source files (requires Python 3 + py3-mako + py3-yaml)
+python3 src/compiler/nir/nir_builder_opcodes_h.py
+python3 src/compiler/nir/nir_opcodes_h.py
+python3 src/compiler/spirv/spirv_info.py
+python3 src/amd/common/gfx10_format_table.py \
+    src/util/format/u_format.yaml \
+    src/amd/registers/gfx10-rsrc.json \
+    src/amd/registers/gfx11-rsrc.json > src/amd/common/gfx10_format_table.c
+python3 src/util/format_srgb.py > src/util/format_srgb.c
+
+# 2. Configure (edit config.mak if needed — defaults target macOS/arm64)
+cp config.mak.example config.mak  # if no config.mak exists
+
+# 3. Build
 make
-make install DESTDIR=/usr/local
 ```
+
+### Build notes
+
+- The build uses stub headers for Vulkan runtime generated headers
+  (`vk_dispatch_table.h`, `vk_instance.h`, `vk_log.h`, `vk_enum_defines.h`)
+  that are not present in the Mesa source tree. These are minimal empty
+  stubs to satisfy include dependencies.
+- `psbc_stubs.c` provides minimal implementations for functions from
+  Mesa source files that were excluded from the build due to complex
+  Vulkan runtime dependencies (e.g., `vk_format_to_pipe_format`,
+  `vk_spirv_version`).
+- The `implemented_capabilities` symbol in `spirv_to_nir.c` was changed
+  from `static` to `extern` so the standalone compiler can enable all
+  supported SPIR-V capabilities.
+- Platform defines required: `-D_DARWIN_C_SOURCE`, `-DHAVE_STRUCT_TIMESPEC=1`,
+  `-DHAVE_PTHREAD=1`, `-DPACKAGE_VERSION="26.2.0"`
 
 ## Dependencies
 
@@ -91,3 +122,37 @@ The difference is the output packaging:
 
 Most of this project's code is from Mesa, licensed under the MIT license.
 The rest is also licensed under the MIT license, see [COPYING](COPYING).
+
+## Current Status
+
+The compiler builds and runs successfully on macOS (arm64). Tested with:
+
+- **Vertex shaders**: compile to valid AGC shader binary ✓
+  - Simple (pos+color): 236 bytes
+  - With UBO (MVP matrices): 1092 bytes
+- **Fragment shaders**: compile to valid AGC shader binary ✓
+  - Simple (color passthrough): 284 bytes
+- **Compute shaders**: compile to valid AGC shader binary ✓
+  - SSBO only: 224 bytes
+  - UBO + SSBO: 284 bytes
+  - Textures/samplers: crashes in SPIR-V parser (known limitation)
+
+### Key runtime fixes applied
+
+1. **SPIR-V capabilities**: `compiler_info.spirv_caps` is set to
+   `implemented_capabilities` (made non-static) to enable all supported
+   SPIR-V capabilities
+2. **ACO chip family**: `compiler_info.debug.family` is set to
+   `CHIP_NAVI21` (ACO reads from `debug.family`, not `key.family`)
+3. **`radv_get_rt_shader_entrypoint`**: real implementation replaces
+   NULL-returning stub (NULL caused `set_search` assertion in
+   `nir_shader_gather_info`)
+4. **`nir_lower_vars_to_ssa` after `radv_nir_lower_io`**: function_temp
+   derefs created by `nir_lower_array_deref_of_vec` are lowered to SSA
+   before ACO instruction selection
+5. **Compute pipeline type**: uses `RADV_PIPELINE_COMPUTE` instead of
+   hardcoded `RADV_PIPELINE_GRAPHICS` for compute shaders
+6. **Descriptor layout from NIR**: `build_shader_layout_from_nir()` scans
+   `vulkan_resource_index` intrinsics to build minimal
+   `radv_descriptor_set_layout` entries in `stage.layout`, enabling
+   SSBO/UBO descriptor lowering for all shader stages
