@@ -3,7 +3,7 @@
  *
  * Compiles SPIR-V shaders into the PS5 AgcShaderRecord binary format
  * that sceAgcCreateShader consumes. Uses Mesa 26.2.0 NIR + ACO.
- * Targets GFX10.3 (RDNA2 / Navi21 / PS5 GPU).
+ * Targets the PS5 gfx1013 (Oberon, custom GFX10) GPU.
  */
 
 #include <errno.h>
@@ -14,6 +14,7 @@
 
 #include <agc_shader.h>
 #include <agc_re.h>
+#include <agc_registers.h>
 #include <agc_types.h>
 
 #include "aco_interface.h"
@@ -32,7 +33,7 @@
 
 static const char* VERSION_STR = "0.1.0";
 
-/* Descriptor type sizes for GFX10.3 (no fmask) */
+/* Descriptor type sizes for GFX10 (no fmask) */
 static uint32_t
 desc_type_size(VkDescriptorType type)
 {
@@ -54,8 +55,9 @@ desc_type_size(VkDescriptorType type)
 }
 
 /* Build a minimal radv_shader_layout from NIR descriptor usage.
- * Scans vulkan_resource_index intrinsics to determine which descriptor sets
- * and bindings are used, then creates minimal radv_descriptor_set_layout entries.
+ * Scans vulkan_resource_index intrinsics and texture/image derefs to determine
+ * which descriptor sets and bindings are used, then creates minimal
+ * radv_descriptor_set_layout entries with correct descriptor types.
  *
  * Because radv_descriptor_set_layout has a flexible array member (binding[0]),
  * we allocate extra space for the bindings inline.
@@ -75,7 +77,32 @@ build_shader_layout_from_nir(nir_shader *nir, struct radv_shader_layout *layout)
    memset(set_layouts, 0, sizeof(set_layouts));
    memset(layout, 0, sizeof(*layout));
 
-   /* Scan NIR for vulkan_resource_index to find used descriptor sets/bindings */
+   /* Helper to ensure a set layout exists */
+#define ENSURE_SET(ds) do { \
+      if (desc_set >= MAX_SETS) continue; \
+      if (!layout->set[desc_set].layout) { \
+         layout->set[desc_set].layout = &set_layouts[desc_set].base; \
+         set_layouts[desc_set].base.binding_count = MAX_BINDINGS_PER_SET; \
+         if (desc_set + 1 > layout->num_sets) \
+            layout->num_sets = desc_set + 1; \
+      } \
+   } while (0)
+
+   /* Helper to set up a binding if not already set */
+#define SET_BINDING(ds, bn, vtype, vsize) do { \
+      if (binding >= MAX_BINDINGS_PER_SET) continue; \
+      struct radv_descriptor_set_binding_layout *bl = \
+         &set_layouts[desc_set].bindings[binding]; \
+      if (bl->type == 0) { \
+         bl->type = vtype; \
+         bl->size = vsize; \
+         bl->array_size = 1; \
+         bl->offset = set_layouts[desc_set].base.size; \
+         set_layouts[desc_set].base.size += bl->size; \
+      } \
+   } while (0)
+
+   /* Pass 1: Scan NIR for vulkan_resource_index (UBO/SSBO descriptors) */
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -86,31 +113,108 @@ build_shader_layout_from_nir(nir_shader *nir, struct radv_shader_layout *layout)
                continue;
             unsigned desc_set = nir_intrinsic_desc_set(intrin);
             unsigned binding = nir_intrinsic_binding(intrin);
-            if (desc_set >= MAX_SETS || binding >= MAX_BINDINGS_PER_SET)
-               continue;
+            ENSURE_SET(desc_set);
+            /* Default to storage buffer — both UBO and SSBO use
+             * RADV_BUFFER_DESC_SIZE so this works for uniform buffers too. */
+            SET_BINDING(desc_set, binding,
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, RADV_BUFFER_DESC_SIZE);
+         }
+      }
+   }
 
-            if (!layout->set[desc_set].layout) {
-               layout->set[desc_set].layout = &set_layouts[desc_set].base;
-               set_layouts[desc_set].base.binding_count = MAX_BINDINGS_PER_SET;
-               if (desc_set + 1 > layout->num_sets)
-                  layout->num_sets = desc_set + 1;
+   /* Pass 2: Scan NIR for texture instructions (sampled images / samplers) */
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+
+            /* Check for texture deref and sampler deref sources */
+            nir_deref_instr *tex_deref = NULL;
+            nir_deref_instr *samp_deref = NULL;
+
+            int tex_src = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+            if (tex_src >= 0)
+               tex_deref = nir_src_as_deref(tex->src[tex_src].src);
+
+            int samp_src = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+            if (samp_src >= 0)
+               samp_deref = nir_src_as_deref(tex->src[samp_src].src);
+
+            /* Combined image sampler: both derefs point to the same variable */
+            if (tex_deref && samp_deref) {
+               nir_variable *tex_var = nir_deref_instr_get_variable(tex_deref);
+               nir_variable *samp_var = nir_deref_instr_get_variable(samp_deref);
+               if (tex_var && tex_var == samp_var) {
+                  unsigned desc_set = tex_var->data.descriptor_set;
+                  unsigned binding = tex_var->data.binding;
+                  ENSURE_SET(desc_set);
+                  SET_BINDING(desc_set, binding,
+                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                              align(32 + RADV_SAMPLER_DESC_SIZE, 32));
+                  continue;
+               }
             }
 
-            struct radv_descriptor_set_binding_layout *bl =
-               &set_layouts[desc_set].bindings[binding];
-            if (bl->type == 0) {
-               /* Default to storage buffer — most common for compute.
-                * Both UBO and SSBO use RADV_BUFFER_DESC_SIZE so this works
-                * for uniform buffers too. */
-               bl->type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-               bl->size = RADV_BUFFER_DESC_SIZE;
-               bl->array_size = 1;
-               bl->offset = set_layouts[desc_set].base.size;
-               set_layouts[desc_set].base.size += bl->size;
+            /* Separate texture */
+            if (tex_deref) {
+               nir_variable *var = nir_deref_instr_get_variable(tex_deref);
+               if (var) {
+                  unsigned desc_set = var->data.descriptor_set;
+                  unsigned binding = var->data.binding;
+                  ENSURE_SET(desc_set);
+                  SET_BINDING(desc_set, binding,
+                              VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 32);
+               }
+            }
+
+            /* Separate sampler */
+            if (samp_deref) {
+               nir_variable *var = nir_deref_instr_get_variable(samp_deref);
+               if (var) {
+                  unsigned desc_set = var->data.descriptor_set;
+                  unsigned binding = var->data.binding;
+                  ENSURE_SET(desc_set);
+                  SET_BINDING(desc_set, binding,
+                              VK_DESCRIPTOR_TYPE_SAMPLER, RADV_SAMPLER_DESC_SIZE);
+               }
             }
          }
       }
    }
+
+   /* Pass 3: Scan NIR for image_deref intrinsics (storage images) */
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+
+            /* Check for image_deref_* intrinsics (storage images) */
+            const char *iname = nir_intrinsic_infos[intrin->intrinsic].name;
+            if (!iname || strncmp(iname, "image_deref", 11) != 0)
+               continue;
+
+            nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+            if (!deref)
+               continue;
+            nir_variable *var = nir_deref_instr_get_variable(deref);
+            if (!var)
+               continue;
+
+            unsigned desc_set = var->data.descriptor_set;
+            unsigned binding = var->data.binding;
+            ENSURE_SET(desc_set);
+            SET_BINDING(desc_set, binding,
+                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, RADV_STORAGE_IMAGE_DESC_SIZE);
+         }
+      }
+   }
+
+#undef ENSURE_SET
+#undef SET_BINDING
 }
 
 /* Forward declaration from radv_pipeline.c */
@@ -121,11 +225,13 @@ void radv_postprocess_nir(const struct radv_compiler_info *compiler_info,
 typedef struct {
 	const char* inputfile;
 	const char* outputfile;
+	const char* nggfrontfile;
 	const char* entrypoint;
 	mesa_shader_stage stage;
 	bool showhelp;
 	bool optimise;
 	bool verbose;
+	bool ngg;
 } CmdOptions;
 
 static inline mesa_shader_stage findstage(const char* name) {
@@ -166,6 +272,11 @@ static CmdOptions parsecmdoptions(int argc, char* argv[]) {
 			if (i + 1 < argc) {
 				res.outputfile = argv[i + 1];
 			}
+		} else if (!strcmp(curarg, "--ngg-front")) {
+			if (i + 1 < argc) {
+				res.nggfrontfile = argv[i + 1];
+				res.ngg = true;
+			}
 		} else if (!strcmp(curarg, "-e")) {
 			if (i + 1 < argc) {
 				res.entrypoint = argv[i + 1];
@@ -191,6 +302,7 @@ static inline void showhelp(void) {
 	    "Usage:\n"
 	    "\t-f [path] -- The input SPIRV file to compile\n"
 	    "\t-o [path] -- The output AGC shader binary file\n"
+	    "\t--ngg-front [path] -- Enable vertex NGG and write its GS-front record\n"
 	    "\t-e [entrypoint] -- The entrypoint's name (default: \"main\")\n"
 	    "\t-s [stage] -- The shader's stage name\n"
 	    "\t-Od -- Disable some optimisations\n"
@@ -219,17 +331,17 @@ static inline _Noreturn void fatalf(const char* fmt, ...) {
 static inline AgcShaderType agcshtype(mesa_shader_stage s) {
 	switch (s) {
 	case MESA_SHADER_FRAGMENT:
-		return kAgcShaderTypePs;
+		return kAgcShaderTypePs;     /* 1 */
 	case MESA_SHADER_VERTEX:
-		return kAgcShaderTypeVs;
+		return kAgcShaderTypeVs;     /* 3 */
 	case MESA_SHADER_GEOMETRY:
-		return kAgcShaderTypeGs;
+		return kAgcShaderTypeGs;     /* 4 */
 	case MESA_SHADER_TESS_CTRL:
-		return kAgcShaderTypeHs;
+		return kAgcShaderTypeHs;     /* 5 */
 	case MESA_SHADER_TESS_EVAL:
-		return kAgcShaderTypeLs;
+		return kAgcShaderTypeLs;     /* 7 */
 	case MESA_SHADER_COMPUTE:
-		return kAgcShaderTypeCs;
+		return kAgcShaderTypeCs;     /* 0 */
 	default:
 		fatalf("Unhandled shader type %u", s);
 	}
@@ -269,6 +381,58 @@ static inline uint32_t sh_pgm_hi_reg(mesa_shader_stage s) {
 		return 0x20D;  /* COMPUTE_PGM_HI */
 	default:
 		fatalf("Unhandled shader type for PGM_HI: %u", s);
+	}
+}
+
+/* RSRC1/RSRC2/RSRC3 SH register offsets per shader type.
+ * For graphics stages (PS/VS/GS/HS), RSRC1 = PGM_LO + 2, RSRC2 = PGM_LO + 3.
+ * For compute, the register layout is different — RSRC1/2/3 are at fixed
+ * offsets 0x212/0x213/0x228, NOT relative to PGM_LO. */
+static inline uint32_t sh_rsrc1_reg(mesa_shader_stage s) {
+	switch (s) {
+	case MESA_SHADER_FRAGMENT:
+		return 0x00A;  /* SPI_SHADER_PGM_RSRC1_PS */
+	case MESA_SHADER_VERTEX:
+	case MESA_SHADER_GEOMETRY:
+		return 0x0CA;  /* SPI_SHADER_PGM_RSRC1_ES */
+	case MESA_SHADER_TESS_EVAL:
+		return 0x14A;  /* SPI_SHADER_PGM_RSRC1_LS */
+	case MESA_SHADER_COMPUTE:
+		return 0x212;  /* COMPUTE_PGM_RSRC1 (MMIO 0xB848) */
+	default:
+		fatalf("Unhandled shader type for RSRC1: %u", s);
+	}
+}
+
+static inline uint32_t sh_rsrc2_reg(mesa_shader_stage s) {
+	switch (s) {
+	case MESA_SHADER_FRAGMENT:
+		return 0x00B;  /* SPI_SHADER_PGM_RSRC2_PS */
+	case MESA_SHADER_VERTEX:
+	case MESA_SHADER_GEOMETRY:
+		return 0x0CB;  /* SPI_SHADER_PGM_RSRC2_ES */
+	case MESA_SHADER_TESS_EVAL:
+		return 0x14B;  /* SPI_SHADER_PGM_RSRC2_LS */
+	case MESA_SHADER_COMPUTE:
+		return 0x213;  /* COMPUTE_PGM_RSRC2 (MMIO 0xB84C) */
+	default:
+		fatalf("Unhandled shader type for RSRC2: %u", s);
+	}
+}
+
+static inline uint32_t sh_rsrc3_reg(mesa_shader_stage s) {
+	switch (s) {
+	case MESA_SHADER_FRAGMENT:
+		return 0x007;  /* SPI_SHADER_PGM_RSRC3_PS */
+	case MESA_SHADER_VERTEX:
+	case MESA_SHADER_GEOMETRY:
+		return 0x087;  /* SPI_SHADER_PGM_RSRC3_GS */
+	case MESA_SHADER_TESS_EVAL:
+		return 0x107;  /* SPI_SHADER_PGM_RSRC3_HS */
+	case MESA_SHADER_COMPUTE:
+		return 0x228;  /* COMPUTE_PGM_RSRC3 (MMIO 0xB8A0, GFX10+) */
+	default:
+		fatalf("Unhandled shader type for RSRC3: %u", s);
 	}
 }
 
@@ -340,6 +504,7 @@ typedef struct {
 
 typedef struct {
 	const char* outpath;
+	const char* front_outpath;
 	const struct nir_shader* nir;
 	const struct radv_shader_info* rinfo;
 	const struct radv_shader_args* rargs;
@@ -347,6 +512,7 @@ typedef struct {
 	enum amd_gfx_level gfx_level;
 	enum radeon_family family;
 	mesa_shader_stage stage;
+	bool ngg;
 } BuildContext;
 
 /*
@@ -365,225 +531,364 @@ typedef struct {
  * The SPI_SHADER_PGM_LO/HI register values are also patched by the firmware
  * with the actual code address, so we set them to the code offset here.
  */
-static void buildshaderbinary(
-    const BuildContext* ctx,
-    const uint32_t* code, uint32_t code_dw
-) {
-	FILE* h = fopen(ctx->outpath, "wb");
+static void write_shader_record(
+    const char* path, uint8_t shader_type,
+    const AgcRegEntry* sh_regs, uint32_t num_sh_regs,
+    const AgcRegEntry* cx_regs, uint32_t num_cx_regs,
+    const AgcShaderSpecials* specials,
+    const uint32_t* input_semantics, uint32_t num_input_semantics,
+    const uint32_t* output_semantics, uint32_t num_output_semantics,
+    const uint8_t* code, uint32_t code_size)
+{
+	FILE* h = fopen(path, "wb");
 	if (!h) {
 		fatalf("Failed to open output file with %s", strerror(errno));
 	}
 
-	uint32_t codesize = code_dw * sizeof(uint32_t);
+	const uint32_t header_size = sizeof(AgcShaderRecord);
+	const uint32_t sh_offset = header_size;
+	const uint32_t cx_offset =
+		sh_offset + num_sh_regs * sizeof(AgcRegEntry);
+	const uint32_t specials_offset =
+		cx_offset + num_cx_regs * sizeof(AgcRegEntry);
+	const uint32_t input_offset =
+		specials_offset + (specials ? sizeof(*specials) : 0);
+	const uint32_t output_offset =
+		input_offset + num_input_semantics * sizeof(uint32_t);
+	uint32_t code_offset =
+		output_offset + num_output_semantics * sizeof(uint32_t);
+	code_offset = (code_offset + 3u) & ~3u;
 
-	/* --- Build SH register block --- */
-	/* For VS with prolog, prepend a fetch shader jump instruction. */
-	uint32_t* finalcode = (uint32_t*)malloc(codesize + sizeof(uint32_t));
-	uint32_t* codeptr = finalcode;
+	AgcShaderRecord record = {0};
+	record.magic = AGC_SHADER_RECORD_MAGIC;
+	record.version = AGC_SHADER_RECORD_VERSION_GEN5;
+	record.code = code_offset;
+	record.cx_registers = num_cx_regs ? cx_offset : 0;
+	record.sh_registers = num_sh_regs ? sh_offset : 0;
+	record.specials = specials ? specials_offset : 0;
+	record.input_semantics = num_input_semantics ? input_offset : 0;
+	record.output_semantics = num_output_semantics ? output_offset : 0;
+	memcpy(record.num_input_semantics, &num_input_semantics, sizeof(uint32_t));
+	memcpy(record.num_output_semantics, &num_output_semantics, sizeof(uint32_t));
+	record.shader_type = shader_type;
+	record.num_sh_registers = (uint8_t)num_sh_regs;
+
+	fwrite(&record, 1, sizeof(record), h);
+	fwrite(sh_regs, sizeof(AgcRegEntry), num_sh_regs, h);
+	fwrite(cx_regs, sizeof(AgcRegEntry), num_cx_regs, h);
+	if (specials) {
+		fwrite(specials, 1, sizeof(*specials), h);
+	}
+	fwrite(input_semantics, sizeof(uint32_t), num_input_semantics, h);
+	fwrite(output_semantics, sizeof(uint32_t), num_output_semantics, h);
+
+	const uint32_t data_end =
+		output_offset + num_output_semantics * sizeof(uint32_t);
+	for (uint32_t i = data_end; i < code_offset; i++) {
+		fputc(0, h);
+	}
+	fwrite(code, 1, code_size, h);
+	fclose(h);
+}
+
+static void buildshaderbinary(
+    const BuildContext* ctx,
+    const uint32_t* code, uint32_t code_dw)
+{
+	uint32_t code_size = code_dw * sizeof(uint32_t);
+	uint32_t* final_code = malloc(code_size + sizeof(uint32_t));
+	uint32_t* code_ptr = final_code;
+
+	if (!final_code) {
+		abort();
+	}
 
 	if (ctx->nir->info.stage == MESA_SHADER_VERTEX &&
 	    ctx->rinfo->vs.has_prolog) {
 		/* s_swappc_b64 s[0:1], s[0:1] */
-		finalcode[0] = 0xbe802100;
-		codeptr = finalcode + 1;
-		codesize += sizeof(uint32_t);
+		final_code[0] = 0xbe802100;
+		code_ptr = final_code + 1;
+		code_size += sizeof(uint32_t);
 	}
-	memcpy(codeptr, code, code_dw * sizeof(uint32_t));
+	memcpy(code_ptr, code, code_dw * sizeof(uint32_t));
 
-	AgcRegEntry sh_regs[16];
-	uint32_t num_sh_regs = 0;
-
-	const uint32_t pgm_lo = sh_pgm_lo_reg(ctx->stage);
-	const uint32_t pgm_hi = sh_pgm_hi_reg(ctx->stage);
-
-	/* SPI_SHADER_PGM_LO: low 32 bits of code address (>> 8).
-	 * The firmware patches this at load time, but we set the file offset
-	 * so the structure is complete. */
-	sh_regs[num_sh_regs++] = (AgcRegEntry){ pgm_lo,  0 };  /* patched by firmware */
-	sh_regs[num_sh_regs++] = (AgcRegEntry){ pgm_hi,  0 };  /* patched by firmware */
-
-	/* SPI_SHADER_PGM_RSRC1 / RSRC2 from ACO config */
-	/* RSRC1 register offset = PGM_LO + 2 */
-	sh_regs[num_sh_regs++] = (AgcRegEntry){ pgm_lo + 2, ctx->config->rsrc1 };
-	/* RSRC2 register offset = PGM_LO + 3 */
-	sh_regs[num_sh_regs++] = (AgcRegEntry){ pgm_lo + 3, ctx->config->rsrc2 };
-
-	/* For GFX10.3, RSRC3 is also set (PGM_LO + 4) */
-	if (ctx->gfx_level >= GFX10_3) {
-		sh_regs[num_sh_regs++] = (AgcRegEntry){ pgm_lo + 4, ctx->config->rsrc3 };
-	}
-
-	/* --- Build CX register block --- */
 	AgcRegEntry cx_regs[16];
 	uint32_t num_cx_regs = 0;
 
 	if (ctx->stage == MESA_SHADER_FRAGMENT) {
-		/* SPI_PS_INPUT_ENA (0x1B3) and SPI_PS_INPUT_ADDR (0x1B4) */
-		cx_regs[num_cx_regs++] = (AgcRegEntry){ 0x1B3, ctx->config->spi_ps_input_ena };
-		cx_regs[num_cx_regs++] = (AgcRegEntry){ 0x1B4, ctx->config->spi_ps_input_addr };
+		cx_regs[num_cx_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_PS_INPUT_ENA, ctx->config->spi_ps_input_ena};
+		cx_regs[num_cx_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_PS_INPUT_ADDR, ctx->config->spi_ps_input_addr};
 
-		/* SPI_PS_IN_CONTROL (0x2C0) */
-		const bool param_gen = ctx->gfx_level >= GFX11 &&
-				       !ctx->rinfo->ps.num_inputs &&
-				       ctx->config->lds_size;
-		/* On GFX10.3, NUM_INTERP is not precomputed because
-		 * per-primitive attributes are tracked separately in NUM_PRIM_INTERP. */
+		const bool param_gen =
+			ctx->gfx_level >= GFX11 &&
+			!ctx->rinfo->ps.num_inputs &&
+			ctx->config->lds_size;
 		const uint32_t spi_ps_in_control =
 			(ctx->gfx_level != GFX10_3
 			     ? S_0286D8_NUM_INTERP(ctx->rinfo->ps.num_inputs)
 			     : 0) |
 			S_0286D8_PS_W32_EN(ctx->rinfo->wave_size == 32) |
 			S_0286D8_PARAM_GEN(param_gen);
-		cx_regs[num_cx_regs++] = (AgcRegEntry){ 0x2C0, spi_ps_in_control };
-
-		/* SPI_BARYC_CNTL (0x2C8) */
-		cx_regs[num_cx_regs++] = (AgcRegEntry){ 0x2C8, S_0286E0_FRONT_FACE_ALL_BITS(1) };
-
-		/* DB_SHADER_CONTROL (0x8C0 in context space, index 0x203) */
-		cx_regs[num_cx_regs++] = (AgcRegEntry){ 0x203, compute_db_shader_control(ctx->rinfo) };
-
-		/* CB_SHADER_MASK (0x8C4 in context space, index 0x204) */
-		cx_regs[num_cx_regs++] = (AgcRegEntry){ 0x204,
-			ac_get_cb_shader_mask(ctx->rinfo->ps.spi_shader_col_format) };
-
-		/* SPI_SHADER_COL_FORMAT (0x1B8 in context space, index 0x087) */
-		cx_regs[num_cx_regs++] = (AgcRegEntry){ 0x087, ctx->rinfo->ps.spi_shader_col_format };
-
-		/* SPI_SHADER_Z_FORMAT (0x1B0 in context space, index 0x086) */
-		cx_regs[num_cx_regs++] = (AgcRegEntry){ 0x086,
-			ac_get_spi_shader_z_format(
-				ctx->rinfo->ps.writes_z,
-				ctx->rinfo->ps.writes_stencil,
-				ctx->rinfo->ps.writes_sample_mask,
-				ctx->rinfo->ps.writes_mrt0_alpha
-			) };
+		cx_regs[num_cx_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_PS_IN_CONTROL, spi_ps_in_control};
+		cx_regs[num_cx_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_BARYC_CNTL, S_0286E0_FRONT_FACE_ALL_BITS(1)};
+		cx_regs[num_cx_regs++] =
+			(AgcRegEntry){AGC_REG_DB_SHADER_CONTROL, compute_db_shader_control(ctx->rinfo)};
+		cx_regs[num_cx_regs++] =
+			(AgcRegEntry){AGC_REG_CB_SHADER_MASK,
+			    ac_get_cb_shader_mask(
+			        ctx->rinfo->ps.spi_shader_col_format)};
+		cx_regs[num_cx_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_SHADER_COL_FORMAT,
+			    ctx->rinfo->ps.spi_shader_col_format};
+		cx_regs[num_cx_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_SHADER_Z_FORMAT,
+			    ac_get_spi_shader_z_format(
+			        ctx->rinfo->ps.writes_z,
+			        ctx->rinfo->ps.writes_stencil,
+			        ctx->rinfo->ps.writes_sample_mask,
+			        ctx->rinfo->ps.writes_mrt0_alpha)};
 	}
 
 	if (ctx->stage == MESA_SHADER_VERTEX) {
-		/* SPI_VS_OUT_CONFIG (0x6C4 in context space, index 0x0B1) */
-		const uint32_t nparams = MAX2(ctx->rinfo->outinfo.param_exports, 1);
-		cx_regs[num_cx_regs++] = (AgcRegEntry){ 0x0B1, S_0286C4_VS_EXPORT_COUNT(nparams - 1) };
+		const uint32_t nparams =
+			MAX2(ctx->rinfo->outinfo.param_exports, 1);
+		cx_regs[num_cx_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_VS_OUT_CONFIG,
+			    S_0286C4_VS_EXPORT_COUNT(nparams - 1)};
 
-		/* SPI_SHADER_POS_FORMAT (0x70C in context space, index 0x0C7) */
-		unsigned clip_dist_mask = 0, cull_dist_mask = 0;
+		unsigned clip_dist_mask = 0;
+		unsigned cull_dist_mask = 0;
 		const unsigned num_pos_exports =
-		    get_num_pos_exports(ctx->rinfo, &clip_dist_mask, &cull_dist_mask);
-		cx_regs[num_cx_regs++] = (AgcRegEntry){ 0x0C7,
-			S_02870C_POS0_EXPORT_FORMAT(V_02870C_SPI_SHADER_4COMP) |
-			S_02870C_POS1_EXPORT_FORMAT(num_pos_exports > 1 ? V_02870C_SPI_SHADER_4COMP : V_02870C_SPI_SHADER_NONE) |
-			S_02870C_POS2_EXPORT_FORMAT(num_pos_exports > 2 ? V_02870C_SPI_SHADER_4COMP : V_02870C_SPI_SHADER_NONE) |
-			S_02870C_POS3_EXPORT_FORMAT(num_pos_exports > 3 ? V_02870C_SPI_SHADER_4COMP : V_02870C_SPI_SHADER_NONE) };
+			get_num_pos_exports(
+			    ctx->rinfo, &clip_dist_mask, &cull_dist_mask);
+		cx_regs[num_cx_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_SHADER_POS_FORMAT,
+			    S_02870C_POS0_EXPORT_FORMAT(
+			        V_02870C_SPI_SHADER_4COMP) |
+			    S_02870C_POS1_EXPORT_FORMAT(
+			        num_pos_exports > 1
+			            ? V_02870C_SPI_SHADER_4COMP
+			            : V_02870C_SPI_SHADER_NONE) |
+			    S_02870C_POS2_EXPORT_FORMAT(
+			        num_pos_exports > 2
+			            ? V_02870C_SPI_SHADER_4COMP
+			            : V_02870C_SPI_SHADER_NONE) |
+			    S_02870C_POS3_EXPORT_FORMAT(
+			        num_pos_exports > 3
+			            ? V_02870C_SPI_SHADER_4COMP
+			            : V_02870C_SPI_SHADER_NONE)};
 
-		/* PA_CL_VS_OUT_CNTL (0x81C in context space, index 0x207) */
-		const uint32_t total_mask = clip_dist_mask | cull_dist_mask;
+		const uint32_t total_mask =
+			clip_dist_mask | cull_dist_mask;
 		const bool misc_vec_ena =
 			ctx->rinfo->outinfo.writes_pointsize ||
 			ctx->rinfo->outinfo.writes_layer ||
 			ctx->rinfo->outinfo.writes_viewport_index ||
 			ctx->rinfo->outinfo.writes_primitive_shading_rate;
-		cx_regs[num_cx_regs++] = (AgcRegEntry){ 0x207,
-			S_02881C_USE_VTX_POINT_SIZE(ctx->rinfo->outinfo.writes_pointsize) |
-			S_02881C_USE_VTX_RENDER_TARGET_INDX(ctx->rinfo->outinfo.writes_layer) |
-			S_02881C_USE_VTX_VIEWPORT_INDX(ctx->rinfo->outinfo.writes_viewport_index) |
-			S_02881C_USE_VTX_VRS_RATE(ctx->rinfo->outinfo.writes_primitive_shading_rate) |
-			S_02881C_VS_OUT_MISC_VEC_ENA(misc_vec_ena) |
-			S_02881C_VS_OUT_MISC_SIDE_BUS_ENA(
-				misc_vec_ena || (ctx->gfx_level >= GFX10_3 && num_pos_exports > 1)) |
-			S_02881C_VS_OUT_CCDIST0_VEC_ENA((total_mask & 0x0f) != 0) |
-			S_02881C_VS_OUT_CCDIST1_VEC_ENA((total_mask & 0xf0) != 0) |
-			total_mask << 8 | clip_dist_mask };
+		cx_regs[num_cx_regs++] =
+			(AgcRegEntry){AGC_REG_PA_CL_VS_OUT_CNTL,
+			    S_02881C_USE_VTX_POINT_SIZE(
+			        ctx->rinfo->outinfo.writes_pointsize) |
+			    S_02881C_USE_VTX_RENDER_TARGET_INDX(
+			        ctx->rinfo->outinfo.writes_layer) |
+			    S_02881C_USE_VTX_VIEWPORT_INDX(
+			        ctx->rinfo->outinfo.writes_viewport_index) |
+			    S_02881C_USE_VTX_VRS_RATE(
+			        ctx->rinfo->outinfo.writes_primitive_shading_rate) |
+			    S_02881C_VS_OUT_MISC_VEC_ENA(misc_vec_ena) |
+			    S_02881C_VS_OUT_MISC_SIDE_BUS_ENA(
+			        misc_vec_ena ||
+			        (ctx->gfx_level >= GFX10_3 &&
+			         num_pos_exports > 1)) |
+			    S_02881C_VS_OUT_CCDIST0_VEC_ENA(
+			        (total_mask & 0x0f) != 0) |
+			    S_02881C_VS_OUT_CCDIST1_VEC_ENA(
+			        (total_mask & 0xf0) != 0) |
+			    total_mask << 8 | clip_dist_mask};
 	}
 
-	/* --- Build input/output semantics --- */
-	/* PS5 AGC uses simple uint32_t arrays for input/output semantics.
-	 * Each entry is a semantic index. The exact format is still being
-	 * reverse-engineered; we use the same semantic indexing as PS4 GNM. */
-	const uint32_t num_input_semantics =
-		util_bitcount64(ctx->nir->info.inputs_read);
-	/* Exclude position from output exports (doesn't count as a semantic). */
-	const uint32_t num_output_semantics =
-		util_bitcount64(ctx->nir->info.outputs_written & ~VARYING_BIT_POS);
+	uint32_t input_semantics[64] = {0};
+	uint32_t output_semantics[64] = {0};
+	uint32_t num_input_semantics = 0;
+	uint32_t num_output_semantics = 0;
+	const uint64_t user_varying_mask =
+		~((1ull << VARYING_SLOT_VAR0) - 1ull);
+	uint64_t input_mask =
+		ctx->nir->info.inputs_read & user_varying_mask;
+	uint64_t output_mask =
+		ctx->nir->info.outputs_written & user_varying_mask;
 
-	uint32_t* input_semantics = calloc(num_input_semantics, sizeof(uint32_t));
-	uint32_t* output_semantics = calloc(num_output_semantics, sizeof(uint32_t));
-
-	for (uint32_t i = 0; i < num_input_semantics; i++) {
-		input_semantics[i] = 15 + i;
-	}
-	for (uint32_t i = 0; i < num_output_semantics; i++) {
-		output_semantics[i] = 15 + i;
-	}
-
-	/* --- Compute file layout --- */
-	const uint32_t header_size = sizeof(AgcShaderRecord);  /* 0x60 */
-	const uint32_t sh_block_size = num_sh_regs * sizeof(AgcRegEntry);
-	const uint32_t cx_block_size = num_cx_regs * sizeof(AgcRegEntry);
-	const uint32_t input_sem_size = num_input_semantics * sizeof(uint32_t);
-	const uint32_t output_sem_size = num_output_semantics * sizeof(uint32_t);
-
-	/* Offsets from start of file */
-	uint32_t sh_offset = header_size;
-	uint32_t cx_offset = sh_offset + sh_block_size;
-	uint32_t input_sem_offset = cx_offset + cx_block_size;
-	uint32_t output_sem_offset = input_sem_offset + input_sem_size;
-	uint32_t code_offset = output_sem_offset + output_sem_size;
-
-	/* Align code to 4 bytes (should already be, but just in case) */
-	code_offset = (code_offset + 3) & ~3u;
-
-	/* --- Write AgcShaderRecord header --- */
-	AgcShaderRecord record = {0};
-	record.magic = AGC_SHADER_RECORD_MAGIC;
-	record.version = AGC_SHADER_RECORD_VERSION_GEN5;
-	record.user_data = 0;  /* no user data table for now */
-	record.code = code_offset;
-	record.cx_registers = cx_offset;
-	record.sh_registers = sh_offset;
-	record.specials = 0;  /* no specials for now */
-	record.input_semantics = input_sem_offset;
-	record.output_semantics = output_sem_offset;
-
-	/* num_input_semantics at offset 0x50 */
-	memcpy(record.num_input_semantics, &num_input_semantics, sizeof(uint32_t));
-	/* num_output_semantics at offset 0x56 */
-	memcpy(record.num_output_semantics, &num_output_semantics, sizeof(uint32_t));
-	/* shader_type at offset 0x5A */
-	record.shader_type = (uint8_t)agcshtype(ctx->stage);
-	/* num_sh_registers at offset 0x5C */
-	record.num_sh_registers = (uint8_t)num_sh_regs;
-
-	fwrite(&record, 1, sizeof(record), h);
-
-	/* --- Write SH register block --- */
-	for (uint32_t i = 0; i < num_sh_regs; i++) {
-		fwrite(&sh_regs[i], 1, sizeof(AgcRegEntry), h);
+	for (uint32_t slot = 0; slot < 64; slot++) {
+		if (input_mask & (1ull << slot)) {
+			input_semantics[num_input_semantics] =
+				(slot & 0xffu) |
+				((num_input_semantics & 0x1fu) << 8u);
+			num_input_semantics++;
+		}
+		if (output_mask & (1ull << slot)) {
+			output_semantics[num_output_semantics] =
+				(slot & 0xffu) |
+				((num_output_semantics & 0x1fu) << 8u);
+			num_output_semantics++;
+		}
 	}
 
-	/* --- Write CX register block --- */
-	for (uint32_t i = 0; i < num_cx_regs; i++) {
-		fwrite(&cx_regs[i], 1, sizeof(AgcRegEntry), h);
+	if (ctx->ngg) {
+		const uint32_t checksum = 0;
+		const uint32_t stage_value =
+			S_028B54_ES_EN(V_028B54_ES_STAGE_REAL) |
+			S_028B54_PRIMGEN_EN(1) |
+			S_028B54_MAX_PRIMGRP_IN_WAVE(2) |
+			S_028B54_GS_W32_EN(ctx->rinfo->wave_size == 32) |
+			S_028B54_PRIMGEN_PASSTHRU_EN(
+			    ctx->rinfo->is_ngg_passthrough);
+		uint32_t vert_grp_size =
+			ctx->rinfo->ngg_info.hw_max_esverts;
+		/* GFX10 requires VERT_GRP_SIZE to trail ES_VERTS_PER_SUBGRP by
+		 * five for non-tessellation NGG draws (Mesa gfx10 hang WA). */
+		if (ctx->gfx_level == GFX10 &&
+		    ctx->stage != MESA_SHADER_TESS_EVAL &&
+		    vert_grp_size != 256 && vert_grp_size > 5)
+			vert_grp_size -= 5;
+		const uint32_t ge_cntl =
+			S_03096C_PRIM_GRP_SIZE_GFX10(
+			    ctx->rinfo->ngg_info.max_gsprims) |
+			S_03096C_VERT_GRP_SIZE(vert_grp_size);
+
+		cx_regs[num_cx_regs++] = (AgcRegEntry){
+			AGC_REG_SPI_SHADER_IDX_FORMAT,
+			S_028708_IDX0_EXPORT_FORMAT(
+			    V_028708_SPI_SHADER_1COMP)};
+		cx_regs[num_cx_regs++] = (AgcRegEntry){
+			AGC_REG_GE_MAX_OUTPUT_PER_SUBGROUP,
+			S_0287FC_MAX_VERTS_PER_SUBGROUP(
+			    ctx->rinfo->ngg_info.max_out_verts)};
+		cx_regs[num_cx_regs++] = (AgcRegEntry){
+			AGC_REG_GE_NGG_SUBGRP_CNTL,
+			S_028B4C_PRIM_AMP_FACTOR(
+			    ctx->rinfo->ngg_info.prim_amp_factor) |
+			S_028B4C_THDS_PER_SUBGRP(0)};
+		cx_regs[num_cx_regs++] = (AgcRegEntry){
+			AGC_REG_VGT_GS_ONCHIP_CNTL,
+			S_028A44_ES_VERTS_PER_SUBGRP(
+			    ctx->rinfo->ngg_info.hw_max_esverts) |
+			S_028A44_GS_PRIMS_PER_SUBGRP(
+			    ctx->rinfo->ngg_info.max_gsprims) |
+			S_028A44_GS_INST_PRIMS_IN_SUBGRP(
+			    ctx->rinfo->ngg_info.max_gsprims)};
+		cx_regs[num_cx_regs++] = (AgcRegEntry){
+			AGC_REG_VGT_GS_INSTANCE_CNT,
+			S_028B90_CNT(1)};
+		cx_regs[num_cx_regs++] = (AgcRegEntry){
+			AGC_REG_VGT_GS_MAX_VERT_OUT,
+			ctx->rinfo->gs.vertices_out};
+		cx_regs[num_cx_regs++] = (AgcRegEntry){
+			AGC_REG_VGT_PRIMITIVEID_EN,
+			S_028A84_NGG_DISABLE_PROVOK_REUSE(
+			    ctx->rinfo->outinfo.export_prim_id)};
+		cx_regs[num_cx_regs++] = (AgcRegEntry){
+			AGC_REG_VGT_ESGS_RING_ITEMSIZE, 1u};
+
+		const AgcShaderSpecials specials = {
+			.ge_cntl =
+				{AGC_REG_GE_CNTL, ge_cntl},
+			.vgt_shader_stages_en =
+				{AGC_REG_VGT_SHADER_STAGES_EN, stage_value},
+			.vgt_gs_out_prim_type =
+				{AGC_REG_VGT_GS_OUT_PRIM_TYPE, 2u},
+			.ge_user_vgpr_en =
+				{AGC_REG_GE_USER_VGPR_EN, 0u},
+		};
+		const AgcRegEntry front_regs[] = {
+			{AGC_SPI_SHADER_PGM_CHKSUM_GS, checksum},
+			{AGC_SPI_SHADER_PGM_CHKSUM_GS, checksum},
+			{AGC_SPI_SHADER_PGM_RSRC1_GS, ctx->config->rsrc1},
+			{AGC_SPI_SHADER_PGM_RSRC2_GS, ctx->config->rsrc2},
+		};
+		const int ngg_lds_layout_sgpr =
+			ctx->rinfo->user_sgprs_locs.shader_data[AC_UD_NGG_LDS_LAYOUT].sgpr_idx;
+		if (ngg_lds_layout_sgpr < 0) {
+			fatalf("RADV did not allocate the required NGG LDS layout user SGPR");
+		}
+		const uint32_t ngg_lds_layout_reg =
+			((ctx->rinfo->user_data_0 - SI_SH_REG_OFFSET) >> 2) +
+			(uint32_t)ngg_lds_layout_sgpr;
+		const uint32_t ngg_lds_layout =
+			ctx->rinfo->ngg_info.esgs_ring_size & 0xffffu;
+		fprintf(stderr,
+		    "[psbc] NGG LDS layout: user_sgpr=%d sh_reg=0x%x gs_out_vertex_base=%u\n",
+		    ngg_lds_layout_sgpr, ngg_lds_layout_reg, ngg_lds_layout);
+
+		const AgcRegEntry back_regs[] = {
+			{0x088, 0},
+			{0x089, 0},
+			{ngg_lds_layout_reg, ngg_lds_layout},
+			{AGC_SPI_SHADER_PGM_CHKSUM_GS, checksum},
+			{AGC_SPI_SHADER_PGM_CHKSUM_GS, checksum},
+			{AGC_SPI_SHADER_PGM_RSRC1_GS, ctx->config->rsrc1},
+			{AGC_SPI_SHADER_PGM_RSRC2_GS, ctx->config->rsrc2},
+			/* ACO has no physical-device CU mask.  Match Mesa's conservative
+			 * GFX10 NGG launch state: enable both CU banks, allow the maximum
+			 * wave count, and leave topology-dependent late allocation off. */
+			{AGC_REG_SPI_SHADER_PGM_RSRC3_GS, 0x003fffffu},
+			{AGC_REG_SPI_SHADER_PGM_RSRC4_GS, 0x0000ffffu},
+			{AGC_SPI_SHADER_PGM_LO_ES, 0},
+			{AGC_SPI_SHADER_PGM_LO_ES + 1u, 0},
+		};
+		const uint32_t end_program = 0xbf810000u;
+
+		write_shader_record(
+			ctx->front_outpath,
+			(uint8_t)kAgcShaderBinaryTypeGsFront,
+			front_regs, ARRAY_SIZE(front_regs),
+			NULL, 0, &specials,
+			NULL, 0, NULL, 0,
+			(const uint8_t*)final_code, code_size);
+		write_shader_record(
+			ctx->outpath,
+			(uint8_t)kAgcShaderBinaryTypeGsBack,
+			back_regs, ARRAY_SIZE(back_regs),
+			cx_regs, num_cx_regs, &specials,
+			input_semantics, num_input_semantics,
+			output_semantics, num_output_semantics,
+			(const uint8_t*)&end_program, sizeof(end_program));
+	} else {
+		AgcRegEntry sh_regs[8];
+		uint32_t num_sh_regs = 0;
+		sh_regs[num_sh_regs++] =
+			(AgcRegEntry){sh_pgm_lo_reg(ctx->stage), 0};
+		sh_regs[num_sh_regs++] =
+			(AgcRegEntry){sh_pgm_hi_reg(ctx->stage), 0};
+		sh_regs[num_sh_regs++] =
+			(AgcRegEntry){
+			    sh_rsrc1_reg(ctx->stage), ctx->config->rsrc1};
+		sh_regs[num_sh_regs++] =
+			(AgcRegEntry){
+			    sh_rsrc2_reg(ctx->stage), ctx->config->rsrc2};
+		if (ctx->gfx_level >= GFX10) {
+			/* Physical CU masks and wave limits are not produced by ACO.
+			 * Match Mesa's conservative graphics launch state. */
+			const uint32_t rsrc3 = ctx->stage == MESA_SHADER_FRAGMENT
+				? 0x003fffffu
+				: ctx->config->rsrc3;
+			sh_regs[num_sh_regs++] =
+				(AgcRegEntry){sh_rsrc3_reg(ctx->stage), rsrc3};
+		}
+
+		write_shader_record(
+			ctx->outpath, (uint8_t)agcshtype(ctx->stage),
+			sh_regs, num_sh_regs,
+			cx_regs, num_cx_regs, NULL,
+			input_semantics, num_input_semantics,
+			output_semantics, num_output_semantics,
+			(const uint8_t*)final_code, code_size);
 	}
 
-	/* --- Write input semantics --- */
-	fwrite(input_semantics, 1, input_sem_size, h);
-
-	/* --- Write output semantics --- */
-	fwrite(output_semantics, 1, output_sem_size, h);
-
-	/* --- Alignment padding before code --- */
-	uint32_t pad_size = code_offset - (output_sem_offset + output_sem_size);
-	for (uint32_t i = 0; i < pad_size; i++) {
-		uint8_t zero = 0;
-		fwrite(&zero, 1, 1, h);
-	}
-
-	/* --- Write shader code --- */
-	fwrite(finalcode, 1, codesize, h);
-
-	free(finalcode);
-	free(input_semantics);
-	free(output_semantics);
-	fclose(h);
+	free(final_code);
 }
 
 int main(int argc, char** argv) {
@@ -602,6 +907,9 @@ int main(int argc, char** argv) {
 	}
 	if (opts.stage == MESA_SHADER_NONE) {
 		fatal("Please pass a valid shader stage");
+	}
+	if (opts.ngg && opts.stage != MESA_SHADER_VERTEX) {
+		fatal("--ngg-front is valid only for vertex shaders");
 	}
 
 	FILE* inputhandle = fopen(opts.inputfile, "rb");
@@ -624,13 +932,14 @@ int main(int argc, char** argv) {
 
 	fclose(inputhandle);
 
-	/* PS5 GPU is RDNA2 (GFX10.3), CHIP_NAVI21 */
-	const enum amd_gfx_level gfxlevel = GFX10_3;
-	const enum radeon_family chipfamily = CHIP_NAVI21;
+	/* Oberon uses AMD's gfx1013 ISA target. Mesa models CHIP_GFX1013 as
+	 * GFX10 with the console/BC-250 ray-tracing extensions. */
+	const enum amd_gfx_level gfxlevel = GFX10;
+	const enum radeon_family chipfamily = CHIP_GFX1013;
 
 	glsl_type_singleton_init_or_ref();
 
-	/* Construct ac_compiler_info for PS5 (GFX10.3 / RDNA2) */
+	/* Construct ac_compiler_info for the PS5 gfx1013 target. */
 	struct ac_compiler_info ac_info = {0};
 	ac_info.gfx_level = gfxlevel;
 	ac_info.max_waves_per_simd = 16;
@@ -657,6 +966,22 @@ int main(int argc, char** argv) {
 	compiler_info.key.family = chipfamily;
 	compiler_info.debug.family = chipfamily;
 	compiler_info.key.load_grid_size_from_user_sgpr = true;
+	compiler_info.key.use_ngg = opts.ngg;
+
+	/* Descriptor sizes for GFX10 — needed by radv_nir_lower_descriptors
+	 * and spirv_to_nir (which uses them to compute descriptor sizes for
+	 * OpTypeImage, OpTypeSampler, and OpTypeBuffer constants).
+	 * Combined image+sampler layout: [0..31] image descriptor, [32..47] sampler
+	 * descriptor, padded to 64-byte alignment. */
+	compiler_info.sampled_image_desc_size = 32;
+	compiler_info.combined_image_sampler_desc_size = 32;
+	compiler_info.combined_image_sampler_offset = 32;
+	compiler_info.sampler_descriptor_size = RADV_SAMPLER_DESC_SIZE;
+	compiler_info.sampler_descriptor_alignment = RADV_SAMPLER_DESC_SIZE;
+	compiler_info.image_descriptor_size = RADV_STORAGE_IMAGE_DESC_SIZE;
+	compiler_info.image_descriptor_alignment = RADV_STORAGE_IMAGE_DESC_SIZE;
+	compiler_info.buffer_descriptor_size = RADV_BUFFER_DESC_SIZE;
+	compiler_info.buffer_descriptor_alignment = RADV_BUFFER_DESC_SIZE;
 
 	/* Enable all implemented SPIR-V capabilities */
 	extern const struct spirv_capabilities implemented_capabilities;
@@ -680,14 +1005,17 @@ int main(int argc, char** argv) {
 	    .lower_view_index_to_device_index = false,
 	};
 
+	fprintf(stderr, "[psbc] SPIRV to NIR begin\n");
 	nir_shader* nir = radv_shader_spirv_to_nir(
 	    &compiler_info, &stage, &spirv_options, false
 	);
+	fprintf(stderr, "[psbc] SPIRV to NIR done: %p\n", (void*)nir);
 
 	if (!nir) {
 		fatal("SPIRV to NIR compilation failed");
 	}
 
+	fprintf(stderr, "[psbc] optimize NIR\n");
 	if (opts.verbose) {
 		puts("========================");
 		puts("BEFORE NIR OPTIMISATIONS");
@@ -698,6 +1026,7 @@ int main(int argc, char** argv) {
 	/* Optimize NIR */
 	radv_optimize_nir(nir, !opts.optimise);
 
+	fprintf(stderr, "[psbc] gather info + lower io\n");
 	/* Gather info again — outputs_read can be out-of-date */
 	nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 	radv_nir_lower_io(nir);
@@ -711,12 +1040,16 @@ int main(int argc, char** argv) {
 		nir_print_shader(nir, stdout);
 	}
 
+	fprintf(stderr, "[psbc] shader info init\n");
 	/* Shader info + args + postprocess */
 	radv_nir_shader_info_init(stage.stage, stage.next_stage, &stage.info);
+	stage.info.is_ngg = opts.ngg;
 
+	fprintf(stderr, "[psbc] build shader layout\n");
 	/* Build descriptor layout from NIR reflection into stage.layout */
 	build_shader_layout_from_nir(nir, &stage.layout);
 
+	fprintf(stderr, "[psbc] gfx_state setup\n");
 	struct radv_graphics_state_key gfx_state = {0};
 	gfx_state.ps.epilog.spi_shader_col_format = V_028714_SPI_SHADER_FP16_ABGR;
 	gfx_state.ps.epilog.color_is_int8 = 0xff;
@@ -725,11 +1058,18 @@ int main(int argc, char** argv) {
 	enum radv_pipeline_type pipeline_type =
 	    (opts.stage == MESA_SHADER_COMPUTE) ? RADV_PIPELINE_COMPUTE : RADV_PIPELINE_GRAPHICS;
 
+	fprintf(stderr, "[psbc] shader info pass\n");
 	radv_nir_shader_info_pass(
 	    &compiler_info, nir, &stage.layout, &stage.key, &gfx_state,
 	    pipeline_type, false, &stage.info
 	);
+	if (opts.ngg) {
+		stage.info.has_ngg_culling = false;
+		stage.info.is_ngg_passthrough =
+			!stage.info.outinfo.export_prim_id;
+	}
 
+	fprintf(stderr, "[psbc] declare shader args\n");
 	radv_declare_shader_args(
 	    &compiler_info, &gfx_state, &stage, MESA_SHADER_NONE, NULL
 	);
@@ -738,9 +1078,19 @@ int main(int argc, char** argv) {
 	stage.info.user_sgprs_locs = stage.args.user_sgprs_locs;
 	stage.info.inline_push_constant_mask = stage.args.ac.inline_push_const_mask;
 
+	fprintf(stderr, "[psbc] postprocess NIR\n");
 	radv_postprocess_nir(
 	    &compiler_info, &gfx_state, &stage
 	);
+	fprintf(stderr, "[psbc] postprocess NIR done\n");
+	if (opts.ngg) {
+		gfx10_get_ngg_info(
+		    &compiler_info, &stage.info, NULL,
+		    &stage.info.ngg_info
+		);
+		stage.info.nir_shared_size =
+			stage.info.ngg_info.lds_size;
+	}
 
 	if (opts.verbose) {
 		puts("==========================");
@@ -749,6 +1099,7 @@ int main(int argc, char** argv) {
 		nir_print_shader(nir, stdout);
 	}
 
+	fprintf(stderr, "[psbc] ACO compile\n");
 	/* Compile NIR to GCN ISA via ACO */
 	struct radv_shader_binary* binary = radv_shader_nir_to_asm(
 	    &compiler_info, &stage, &nir, 1, &gfx_state
@@ -768,6 +1119,7 @@ int main(int argc, char** argv) {
 	/* Build the PS5 AGC shader binary file */
 	const BuildContext buildctx = {
 	    .outpath = opts.outputfile,
+	    .front_outpath = opts.nggfrontfile,
 	    .rinfo = &binary->info,
 	    .rargs = &stage.args,
 	    .config = &binary->config,
@@ -775,6 +1127,7 @@ int main(int argc, char** argv) {
 	    .gfx_level = gfxlevel,
 	    .family = chipfamily,
 	    .stage = opts.stage,
+	    .ngg = opts.ngg,
 	};
 	buildshaderbinary(&buildctx, code, code_dw);
 

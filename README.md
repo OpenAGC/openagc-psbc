@@ -6,14 +6,15 @@ Mesa's NIR and ACO compilers.
 It takes SPIR-V shaders and compiles them into the PS5 `AgcShaderRecord`
 binary format that `sceAgcCreateShader` consumes.
 
-The PS5 GPU is RDNA2 (GFX10.3, Navi21). The compiler targets this GPU
+The PS5 GPU is gfx1013 (Oberon, custom GFX10). The compiler targets this GPU
 exclusively — no PS4 legacy targets.
 
 ## Features
 
 - SPIR-V input → NIR → ACO → GCN ISA → PS5 AGC Shader Binary output
 - Vertex, Pixel (Fragment), and Compute shaders supported
-- Target: PS5 (GFX10.3/RDNA2, `CHIP_NAVI21`)
+- Opt-in gfx1013 no-GS NGG lowering with GS-front/GS-back AGC records
+- Target: PS5 (gfx1013/Oberon, `GFX10` + `CHIP_GFX1013`)
 - Wave32 for PS/CS, Wave64 for VS/GS
 - Built on Mesa 26.2.0 (NIR + ACO compiler infrastructure)
 - Uses `radv_shader_nir_to_asm()` for the full ACO compile pipeline
@@ -31,7 +32,10 @@ The compiler produces a binary file with the following layout:
        - {offset, value} pairs for SPI_SHADER_PGM_LO/HI, RSRC1/2/3
        - PGM_LO/HI values are patched by sceAgcCreateShader at load time
 [...]  CX register block (num_cx_regs × 8 bytes)
-       - {offset, value} pairs for SPI_PS_INPUT_ENA/ADDR, DB_SHADER_CONTROL, etc.
+       - {offset, value} pairs using named GFX10/OpenAGC register offsets
+[...]  AgcShaderSpecials (NGG records)
+       - GE_CNTL, VGT_SHADER_STAGES_EN, VGT_GS_OUT_PRIM_TYPE,
+         GE_USER_VGPR_EN
 [...]  Input semantics array
 [...]  Output semantics array
 [...]  Code body (raw GCN ISA machine code, 4-byte aligned)
@@ -40,8 +44,14 @@ The compiler produces a binary file with the following layout:
 ## Usage
 
 ```sh
-# Compile a vertex shader
+# Compile a legacy vertex shader
 openagc-psbc -s vertex -f input.spv -o output.sb
+
+# Compile a gfx1013 no-GS NGG vertex shader.
+# -o receives the GS-back state/resource record; --ngg-front receives
+# the executable front record fused into SPI_SHADER_PGM_LO_ES.
+openagc-psbc -s vertex -f input.spv \
+    -o output_ngg_back.sb --ngg-front output_ngg_front.sb
 
 # Compile a fragment shader
 openagc-psbc -s fragment -f input.spv -o output.sb
@@ -128,8 +138,9 @@ The rest is also licensed under the MIT license, see [COPYING](COPYING).
 The compiler builds and runs successfully on macOS (arm64). Tested with:
 
 - **Vertex shaders**: compile to valid AGC shader binary ✓
-  - Simple (pos+color): 236 bytes
-  - With UBO (MVP matrices): 1092 bytes
+  - Legacy single-record output remains available
+  - gfx1013 no-GS NGG lowering emits fusion-compatible GS-front/GS-back records
+  - Triangle NGG path is hardware-validated on PS5 with 1,036,800 magenta pixels
 - **Fragment shaders**: compile to valid AGC shader binary ✓
   - Simple (color passthrough): 284 bytes
 - **Compute shaders**: compile to valid AGC shader binary ✓
@@ -143,7 +154,7 @@ The compiler builds and runs successfully on macOS (arm64). Tested with:
    `implemented_capabilities` (made non-static) to enable all supported
    SPIR-V capabilities
 2. **ACO chip family**: `compiler_info.debug.family` is set to
-   `CHIP_NAVI21` (ACO reads from `debug.family`, not `key.family`)
+   `CHIP_GFX1013` (ACO reads from `debug.family`, not `key.family`)
 3. **`radv_get_rt_shader_entrypoint`**: real implementation replaces
    NULL-returning stub (NULL caused `set_search` assertion in
    `nir_shader_gather_info`)

@@ -2,8 +2,15 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include "nir.h"
 #include "nir/radv_nir_rt_stage_functions.h"
+
+/* psbc_log — patched into Mesa's spirv_to_nir.c for debugging */
+void psbc_log(const char* msg)
+{
+   fprintf(stderr, "[psbc] %s\n", msg);
+}
 
 /* From vk_nir.c */
 bool nir_vk_is_not_xfb_output(const nir_variable *var)
