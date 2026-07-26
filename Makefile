@@ -478,9 +478,12 @@ MESA_SRCS_CPP = \
 
 PSBC_OBJS = $(PSBC_SRCS:%.c=%.o) $(MESA_SRCS_C:%.c=%.o) $(MESA_SRCS_CPP:%.cpp=%.o)
 
-.PHONY: all clean install generated
+.PHONY: all clean install generated test
 
 all: $(PSBC)
+
+test: $(PSBC)
+	$(SHELL) tests/test_varying_export.sh ./$(PSBC)
 
 # Generate Mesa codegen sources
 generated: $(GENERATED_SRCS)

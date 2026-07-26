@@ -223,6 +223,14 @@ void radv_postprocess_nir(const struct radv_compiler_info *compiler_info,
                           struct radv_shader_stage *stage);
 
 typedef struct {
+	uint32_t location;
+	uint32_t binding;
+	uint32_t offset;
+	uint32_t stride;
+	enum pipe_format format;
+} VertexAttributeOption;
+
+typedef struct {
 	const char* inputfile;
 	const char* outputfile;
 	const char* nggfrontfile;
@@ -232,6 +240,9 @@ typedef struct {
 	bool optimise;
 	bool verbose;
 	bool ngg;
+	bool wave32;
+	VertexAttributeOption vertex_attributes[MAX_VERTEX_ATTRIBS];
+	uint32_t num_vertex_attributes;
 } CmdOptions;
 
 static inline mesa_shader_stage findstage(const char* name) {
@@ -251,6 +262,35 @@ static inline mesa_shader_stage findstage(const char* name) {
 		return MESA_SHADER_TASK;
 	}
 	return MESA_SHADER_NONE;
+}
+
+static enum pipe_format parse_vertex_format(const char* name)
+{
+	if (!strcmp(name, "r32_float"))
+		return PIPE_FORMAT_R32_FLOAT;
+	if (!strcmp(name, "r32g32_float"))
+		return PIPE_FORMAT_R32G32_FLOAT;
+	if (!strcmp(name, "r32g32b32_float"))
+		return PIPE_FORMAT_R32G32B32_FLOAT;
+	if (!strcmp(name, "r32g32b32a32_float"))
+		return PIPE_FORMAT_R32G32B32A32_FLOAT;
+	return PIPE_FORMAT_NONE;
+}
+
+static bool parse_vertex_attribute(const char* spec,
+                                   VertexAttributeOption* attribute)
+{
+	char format_name[32];
+	if (sscanf(spec, "%u:%u:%u:%u:%31s",
+	           &attribute->location, &attribute->binding,
+	           &attribute->offset, &attribute->stride,
+	           format_name) != 5)
+		return false;
+	attribute->format = parse_vertex_format(format_name);
+	return attribute->format != PIPE_FORMAT_NONE &&
+	       attribute->location < MAX_VERTEX_ATTRIBS &&
+	       attribute->binding < MAX_VBS &&
+	       attribute->stride <= 0x3fffu;
 }
 
 static CmdOptions parsecmdoptions(int argc, char* argv[]) {
@@ -277,6 +317,20 @@ static CmdOptions parsecmdoptions(int argc, char* argv[]) {
 				res.nggfrontfile = argv[i + 1];
 				res.ngg = true;
 			}
+		} else if (!strcmp(curarg, "--wave32")) {
+			res.wave32 = true;
+		} else if (!strcmp(curarg, "--vertex-attribute")) {
+			if (i + 1 >= argc ||
+			    res.num_vertex_attributes >= MAX_VERTEX_ATTRIBS ||
+			    !parse_vertex_attribute(
+			        argv[i + 1],
+			        &res.vertex_attributes[res.num_vertex_attributes])) {
+				fprintf(stderr,
+				    "Invalid --vertex-attribute; expected "
+				    "location:binding:offset:stride:format\n");
+				exit(EXIT_FAILURE);
+			}
+			res.num_vertex_attributes++;
 		} else if (!strcmp(curarg, "-e")) {
 			if (i + 1 < argc) {
 				res.entrypoint = argv[i + 1];
@@ -303,6 +357,8 @@ static inline void showhelp(void) {
 	    "\t-f [path] -- The input SPIRV file to compile\n"
 	    "\t-o [path] -- The output AGC shader binary file\n"
 	    "\t--ngg-front [path] -- Enable vertex NGG and write its GS-front record\n"
+	    "\t--wave32 -- Compile graphics stages for 32-lane waves\n"
+	    "\t--vertex-attribute [loc:binding:offset:stride:format] (repeatable)\n"
 	    "\t-e [entrypoint] -- The entrypoint's name (default: \"main\")\n"
 	    "\t-s [stage] -- The shader's stage name\n"
 	    "\t-Od -- Disable some optimisations\n"
@@ -823,22 +879,56 @@ static void buildshaderbinary(
 		    "[psbc] NGG LDS layout: user_sgpr=%d sh_reg=0x%x gs_out_vertex_base=%u\n",
 		    ngg_lds_layout_sgpr, ngg_lds_layout_reg, ngg_lds_layout);
 
-		const AgcRegEntry back_regs[] = {
-			{0x088, 0},
-			{0x089, 0},
-			{ngg_lds_layout_reg, ngg_lds_layout},
-			{AGC_SPI_SHADER_PGM_CHKSUM_GS, checksum},
-			{AGC_SPI_SHADER_PGM_CHKSUM_GS, checksum},
-			{AGC_SPI_SHADER_PGM_RSRC1_GS, ctx->config->rsrc1},
-			{AGC_SPI_SHADER_PGM_RSRC2_GS, ctx->config->rsrc2},
+		AgcRegEntry back_regs[16];
+		uint32_t num_back_regs = 0;
+		back_regs[num_back_regs++] = (AgcRegEntry){0x088, 0};
+		back_regs[num_back_regs++] = (AgcRegEntry){0x089, 0};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){ngg_lds_layout_reg, ngg_lds_layout};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_SPI_SHADER_PGM_CHKSUM_GS, checksum};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_SPI_SHADER_PGM_CHKSUM_GS, checksum};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_SPI_SHADER_PGM_RSRC1_GS, ctx->config->rsrc1};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_SPI_SHADER_PGM_RSRC2_GS, ctx->config->rsrc2};
 			/* ACO has no physical-device CU mask.  Match Mesa's conservative
 			 * GFX10 NGG launch state: enable both CU banks, allow the maximum
 			 * wave count, and leave topology-dependent late allocation off. */
-			{AGC_REG_SPI_SHADER_PGM_RSRC3_GS, 0x003fffffu},
-			{AGC_REG_SPI_SHADER_PGM_RSRC4_GS, 0x0000ffffu},
-			{AGC_SPI_SHADER_PGM_LO_ES, 0},
-			{AGC_SPI_SHADER_PGM_LO_ES + 1u, 0},
-		};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_SHADER_PGM_RSRC3_GS, 0x003fffffu};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_SHADER_PGM_RSRC4_GS, 0x0000ffffu};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_SPI_SHADER_PGM_LO_ES, 0};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_SPI_SHADER_PGM_LO_ES + 1u, 0};
+
+		const uint32_t user_data_base_reg =
+			(ctx->rinfo->user_data_0 - SI_SH_REG_OFFSET) >> 2;
+		const int vb_desc_sgpr =
+			ctx->rinfo->user_sgprs_locs
+				.shader_data[AC_UD_VS_VERTEX_BUFFERS].sgpr_idx;
+		if (ctx->rinfo->vs.vb_desc_usage_mask) {
+			if (vb_desc_sgpr < 0)
+				fatalf("RADV did not allocate the vertex-buffer table SGPR");
+			const uint32_t vb_desc_reg =
+				user_data_base_reg + (uint32_t)vb_desc_sgpr;
+			back_regs[num_back_regs++] = (AgcRegEntry){
+				vb_desc_reg, OPENAGC_VERTEX_BUFFER_TABLE_PLACEHOLDER};
+			fprintf(stderr,
+			    "[psbc] Vertex buffer table: user_sgpr=%d sh_reg=0x%x bindings=0x%x\n",
+			    vb_desc_sgpr, vb_desc_reg,
+			    ctx->rinfo->vs.vb_desc_usage_mask);
+		}
+		const int base_vertex_sgpr =
+			ctx->rinfo->user_sgprs_locs
+				.shader_data[AC_UD_VS_BASE_VERTEX_START_INSTANCE].sgpr_idx;
+		if (base_vertex_sgpr >= 0) {
+			back_regs[num_back_regs++] = (AgcRegEntry){
+				user_data_base_reg + (uint32_t)base_vertex_sgpr, 0};
+		}
 		const uint32_t end_program = 0xbf810000u;
 
 		write_shader_record(
@@ -851,13 +941,13 @@ static void buildshaderbinary(
 		write_shader_record(
 			ctx->outpath,
 			(uint8_t)kAgcShaderBinaryTypeGsBack,
-			back_regs, ARRAY_SIZE(back_regs),
+			back_regs, num_back_regs,
 			cx_regs, num_cx_regs, &specials,
 			input_semantics, num_input_semantics,
 			output_semantics, num_output_semantics,
 			(const uint8_t*)&end_program, sizeof(end_program));
 	} else {
-		AgcRegEntry sh_regs[8];
+		AgcRegEntry sh_regs[8 + MAX_SETS];
 		uint32_t num_sh_regs = 0;
 		sh_regs[num_sh_regs++] =
 			(AgcRegEntry){sh_pgm_lo_reg(ctx->stage), 0};
@@ -877,6 +967,25 @@ static void buildshaderbinary(
 				: ctx->config->rsrc3;
 			sh_regs[num_sh_regs++] =
 				(AgcRegEntry){sh_rsrc3_reg(ctx->stage), rsrc3};
+		}
+
+		const uint32_t user_data_base_reg =
+			(ctx->rinfo->user_data_0 - SI_SH_REG_OFFSET) >> 2;
+		for (uint32_t set = 0; set < MAX_SETS; set++) {
+			if (!(ctx->rinfo->user_sgprs_locs.descriptor_sets_enabled &
+			      (1u << set)))
+				continue;
+			const int desc_sgpr =
+				ctx->rinfo->user_sgprs_locs.descriptor_sets[set].sgpr_idx;
+			if (desc_sgpr < 0)
+				fatalf("RADV enabled descriptor set %u without a user SGPR", set);
+			const uint32_t desc_reg =
+				user_data_base_reg + (uint32_t)desc_sgpr;
+			sh_regs[num_sh_regs++] = (AgcRegEntry){
+				desc_reg, OPENAGC_DESCRIPTOR_SET_PLACEHOLDER(set)};
+			fprintf(stderr,
+			    "[psbc] Descriptor set %u: user_sgpr=%d sh_reg=0x%x\n",
+			    set, desc_sgpr, desc_reg);
 		}
 
 		write_shader_record(
@@ -958,8 +1067,11 @@ int main(int argc, char** argv) {
 	/* Construct radv_compiler_info */
 	struct radv_compiler_info compiler_info = {0};
 	compiler_info.ac = &ac_info;
-	compiler_info.hw.address32_hi = 0;
-	compiler_info.key.ge_wave_size = 64;
+	/* PS5 flexible/garlic user allocations occupy the 0x2_xxxxxxxx VA range.
+	 * RADV passes descriptor-table addresses as one low SGPR and reconstructs
+	 * the pointer with this fixed high dword. */
+	compiler_info.hw.address32_hi = 2;
+	compiler_info.key.ge_wave_size = opts.wave32 ? 32 : 64;
 	compiler_info.key.ps_wave_size = 32;  /* PS5 PS uses wave32 */
 	compiler_info.key.cs_wave_size = 32;  /* PS5 CS uses wave32 */
 	compiler_info.key.rt_wave_size = 64;
@@ -1051,6 +1163,19 @@ int main(int argc, char** argv) {
 
 	fprintf(stderr, "[psbc] gfx_state setup\n");
 	struct radv_graphics_state_key gfx_state = {0};
+	for (uint32_t i = 0; i < opts.num_vertex_attributes; i++) {
+		const VertexAttributeOption* attr = &opts.vertex_attributes[i];
+		gfx_state.vi.attributes_valid |= 1u << attr->location;
+		gfx_state.vi.vertex_attribute_bindings[attr->location] =
+			attr->binding;
+		gfx_state.vi.vertex_attribute_offsets[attr->location] =
+			attr->offset;
+		gfx_state.vi.vertex_attribute_strides[attr->location] =
+			attr->stride;
+		gfx_state.vi.vertex_attribute_formats[attr->location] =
+			(uint8_t)attr->format;
+		gfx_state.vi.vertex_binding_align[attr->binding] = 4;
+	}
 	gfx_state.ps.epilog.spi_shader_col_format = V_028714_SPI_SHADER_FP16_ABGR;
 	gfx_state.ps.epilog.color_is_int8 = 0xff;
 	gfx_state.ps.has_epilog = false;
@@ -1063,6 +1188,23 @@ int main(int argc, char** argv) {
 	    &compiler_info, nir, &stage.layout, &stage.key, &gfx_state,
 	    pipeline_type, false, &stage.info
 	);
+	/* RADV normally assigns parameter-export slots while linking the
+	 * pre-raster stages with the fragment shader. psbc compiles each stage
+	 * independently, so perform the user-varying subset of that link step
+	 * here. Without it, param_exports remains zero and NGG emits only the
+	 * hardware-required dummy parameter, which the PS reads as constant 1. */
+	if (opts.stage == MESA_SHADER_VERTEX) {
+		memset(stage.info.outinfo.vs_output_param_offset,
+		       AC_EXP_PARAM_UNDEFINED,
+		       sizeof(stage.info.outinfo.vs_output_param_offset));
+		uint32_t param_exports = 0;
+		for (uint32_t slot = VARYING_SLOT_VAR0; slot < 64; slot++) {
+			if (nir->info.outputs_written & (1ull << slot))
+				stage.info.outinfo.vs_output_param_offset[slot] =
+					(uint8_t)param_exports++;
+		}
+		stage.info.outinfo.param_exports = (uint8_t)param_exports;
+	}
 	if (opts.ngg) {
 		stage.info.has_ngg_culling = false;
 		stage.info.is_ngg_passthrough =

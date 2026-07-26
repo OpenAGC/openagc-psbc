@@ -51,7 +51,10 @@ openagc-psbc -s vertex -f input.spv -o output.sb
 # -o receives the GS-back state/resource record; --ngg-front receives
 # the executable front record fused into SPI_SHADER_PGM_LO_ES.
 openagc-psbc -s vertex -f input.spv \
-    -o output_ngg_back.sb --ngg-front output_ngg_front.sb
+    -o output_ngg_back.sb --ngg-front output_ngg_front.sb \
+    --wave32 \
+    --vertex-attribute 0:0:0:20:r32g32_float \
+    --vertex-attribute 1:0:8:20:r32g32b32_float
 
 # Compile a fragment shader
 openagc-psbc -s fragment -f input.spv -o output.sb
@@ -65,6 +68,16 @@ openagc-psbc -s vertex -f input.spv -o output.sb -Od
 # Verbose output (dumps NIR at each stage)
 openagc-psbc -s vertex -f input.spv -o output.sb -vv
 ```
+
+`--wave32` selects 32-lane waves for geometry/NGG compilation and records
+`VGT_SHADER_STAGES_EN.GS_W32_EN`. Fragment and compute shaders use Wave32 by
+default on gfx1013 and emit their corresponding hardware state. Geometry/NGG
+remains Wave64 unless `--wave32` is requested.
+
+The Wave32 NGG and fragment records are hardware-validated by OpenAGC's
+`agc_graphics.elf` on a real PS5 gfx1013. Two consecutive FW 5.50 runs
+confirmed the record bits, final PM4 state, post-draw marker, and FP16 target
+readback.
 
 ## Building
 
@@ -95,6 +108,21 @@ cp config.mak.example config.mak  # if no config.mak exists
 # 3. Build
 make
 ```
+
+## Testing
+
+The regression test requires `glslangValidator` and verifies that a standalone
+gfx1013 NGG vertex compile lowers an interleaved position/color binding to
+GFX10 buffer loads, exposes the descriptor-table user SGPR, assigns parameter
+export 0, preserves all three channels of a `vec3` varying, and emits Wave32
+state for both NGG and fragment stages:
+
+```sh
+make test
+```
+
+This covers the RADV link-metadata path required for interpolated VS-to-PS
+values; omitting it previously produced a constant-white triangle on hardware.
 
 ### Build notes
 
