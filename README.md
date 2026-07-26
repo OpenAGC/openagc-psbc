@@ -93,6 +93,16 @@ interpolated colors, a live post-draw marker, and 1,800/1,800 completed flips.
 The physical display confirmed a centered colorful triangle on a gray
 background.
 
+The six-vertex FW 5.50 amplification fixture is also hardware-validated. It
+emits two color-preserving half-scale triangles with deterministic 127,488-pixel
+FP16 coverage, eight sampled colors, a live marker, and 1,800/1,800 flips.
+
+Extended FW 5.50 compiler coverage is hardware-validated for a line-list GS
+input and `layout(triangles, invocations=2)`. The line fixture reconstructs one
+full triangle from two input vertices; the invocation fixture emits two
+half-scale copies with deterministic 127,488-pixel FP16 coverage. Both preserve
+interpolated color and complete 1,800/1,800 display flips.
+
 ## Building
 
 You need:
