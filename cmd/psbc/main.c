@@ -237,11 +237,14 @@ typedef struct {
 	const char* nggfrontfile;
 	const char* entrypoint;
 	mesa_shader_stage stage;
+	mesa_shader_stage pre_stage;
 	bool showhelp;
 	bool optimise;
 	bool verbose;
 	bool ngg;
 	bool wave32;
+	uint32_t tess_control_points;
+	uint32_t tess_patches;
 	VertexAttributeOption vertex_attributes[MAX_VERTEX_ATTRIBS];
 	uint32_t num_vertex_attributes;
 } CmdOptions;
@@ -298,7 +301,10 @@ static CmdOptions parsecmdoptions(int argc, char* argv[]) {
 	CmdOptions res = {
 	    .entrypoint = "main",
 	    .stage = MESA_SHADER_NONE,
+	    .pre_stage = MESA_SHADER_NONE,
 	    .optimise = true,
+	    .tess_control_points = 3,
+	    .tess_patches = 8,
 	};
 
 	for (int i = 0; i < argc; i += 1) {
@@ -316,12 +322,27 @@ static CmdOptions parsecmdoptions(int argc, char* argv[]) {
 		} else if (!strcmp(curarg, "--pre-vertex")) {
 			if (i + 1 < argc) {
 				res.prevertexfile = argv[i + 1];
+				res.pre_stage = MESA_SHADER_VERTEX;
+			}
+		} else if (!strcmp(curarg, "--pre-tess-eval")) {
+			if (i + 1 < argc) {
+				res.prevertexfile = argv[i + 1];
+				res.pre_stage = MESA_SHADER_TESS_EVAL;
 			}
 		} else if (!strcmp(curarg, "--ngg-front")) {
 			if (i + 1 < argc) {
 				res.nggfrontfile = argv[i + 1];
 				res.ngg = true;
 			}
+		} else if (!strcmp(curarg, "--merged-front")) {
+			if (i + 1 < argc)
+				res.nggfrontfile = argv[i + 1];
+		} else if (!strcmp(curarg, "--tess-control-points")) {
+			if (i + 1 < argc)
+				res.tess_control_points = (uint32_t)strtoul(argv[i + 1], NULL, 0);
+		} else if (!strcmp(curarg, "--tess-patches")) {
+			if (i + 1 < argc)
+				res.tess_patches = (uint32_t)strtoul(argv[i + 1], NULL, 0);
 		} else if (!strcmp(curarg, "--wave32")) {
 			res.wave32 = true;
 		} else if (!strcmp(curarg, "--vertex-attribute")) {
@@ -362,7 +383,11 @@ static inline void showhelp(void) {
 	    "\t-f [path] -- The input SPIRV file to compile\n"
 	    "\t-o [path] -- The output AGC shader binary file\n"
 	    "\t--ngg-front [path] -- Enable NGG and write its GS-front record\n"
-	    "\t--pre-vertex [path] -- Vertex SPIR-V merged before a geometry shader\n"
+	    "\t--merged-front [path] -- Write a non-NGG merged front-stage record\n"
+	    "\t--pre-vertex [path] -- Vertex SPIR-V merged before geometry or tess-ctrl\n"
+	    "\t--pre-tess-eval [path] -- Tess-eval SPIR-V merged before geometry\n"
+	    "\t--tess-control-points [count] -- Tessellation patch size (default: 3)\n"
+	    "\t--tess-patches [count] -- Patches per HS workgroup (default: 8)\n"
 	    "\t--wave32 -- Compile graphics stages for 32-lane waves\n"
 	    "\t--vertex-attribute [loc:binding:offset:stride:format] (repeatable)\n"
 	    "\t-e [entrypoint] -- The entrypoint's name (default: \"main\")\n"
@@ -568,6 +593,7 @@ typedef struct {
 	const char* outpath;
 	const char* front_outpath;
 	const struct nir_shader* nir;
+	const struct nir_shader* front_nir;
 	const struct radv_shader_info* rinfo;
 	const struct radv_shader_info* front_rinfo;
 	const struct radv_shader_args* rargs;
@@ -577,6 +603,9 @@ typedef struct {
 	enum radeon_family family;
 	mesa_shader_stage stage;
 	uint32_t gs_output_prim;
+	uint32_t tess_control_points;
+	uint32_t tess_output_points;
+	uint32_t tess_patches;
 	bool ngg;
 } BuildContext;
 
@@ -661,6 +690,11 @@ static void buildshaderbinary(
     const uint32_t* code, uint32_t code_dw,
     const uint32_t* front_code, uint32_t front_code_dw)
 {
+	const nir_shader* tess_nir =
+		ctx->stage == MESA_SHADER_TESS_EVAL ? ctx->nir :
+		(ctx->front_nir &&
+		 ctx->front_nir->info.stage == MESA_SHADER_TESS_EVAL
+			? ctx->front_nir : NULL);
 	uint32_t code_size = code_dw * sizeof(uint32_t);
 	uint32_t* final_code = malloc(code_size + sizeof(uint32_t));
 	uint32_t* code_ptr = final_code;
@@ -678,7 +712,7 @@ static void buildshaderbinary(
 	}
 	memcpy(code_ptr, code, code_dw * sizeof(uint32_t));
 
-	AgcRegEntry cx_regs[16];
+	AgcRegEntry cx_regs[24];
 	uint32_t num_cx_regs = 0;
 
 	if (ctx->stage == MESA_SHADER_FRAGMENT) {
@@ -720,6 +754,7 @@ static void buildshaderbinary(
 	}
 
 	if (ctx->stage == MESA_SHADER_VERTEX ||
+	    ctx->stage == MESA_SHADER_TESS_EVAL ||
 	    ctx->stage == MESA_SHADER_GEOMETRY) {
 		const uint32_t nparams =
 			MAX2(ctx->rinfo->outinfo.param_exports, 1);
@@ -804,10 +839,110 @@ static void buildshaderbinary(
 		}
 	}
 
-	if (ctx->ngg) {
+	if (ctx->stage == MESA_SHADER_TESS_CTRL) {
 		const uint32_t checksum = 0;
 		const uint32_t stage_value =
-			S_028B54_ES_EN(V_028B54_ES_STAGE_REAL) |
+			S_028B54_LS_EN(V_028B54_LS_STAGE_ON) |
+			S_028B54_HS_EN(V_028B54_HS_STAGE_ON) |
+			S_028B54_DYNAMIC_HS(1) |
+			S_028B54_HS_W32_EN(ctx->rinfo->wave_size == 32);
+		const AgcShaderSpecials specials = {
+			.ge_cntl = {AGC_REG_GE_CNTL, 0},
+			.vgt_shader_stages_en =
+				{AGC_REG_VGT_SHADER_STAGES_EN, stage_value},
+			.vgt_gs_out_prim_type =
+				{AGC_REG_VGT_GS_OUT_PRIM_TYPE, 0},
+			.ge_user_vgpr_en = {AGC_REG_GE_USER_VGPR_EN, 0},
+		};
+		const struct ac_shader_config* front_config =
+			ctx->front_config ? ctx->front_config : ctx->config;
+		const AgcRegEntry front_regs[] = {
+			{AGC_SPI_SHADER_PGM_CHKSUM_HS, checksum},
+			{AGC_SPI_SHADER_PGM_CHKSUM_HS, checksum},
+			{AGC_SPI_SHADER_PGM_RSRC1_HS, front_config->rsrc1},
+			{AGC_SPI_SHADER_PGM_RSRC2_HS, front_config->rsrc2},
+		};
+		AgcRegEntry back_regs[24];
+		uint32_t num_back_regs = 0;
+		const uint32_t user_data_base_reg =
+			(ctx->rinfo->user_data_0 - SI_SH_REG_OFFSET) >> 2;
+		back_regs[num_back_regs++] = (AgcRegEntry){
+			AGC_REG_SPI_SHADER_USER_DATA_ADDR_LO_HS,
+			OPENAGC_RING_OFFSETS_LO_PLACEHOLDER};
+		back_regs[num_back_regs++] = (AgcRegEntry){
+			AGC_REG_SPI_SHADER_USER_DATA_ADDR_HI_HS,
+			OPENAGC_RING_OFFSETS_HI_PLACEHOLDER};
+		const int layout_sgpr = ctx->rinfo->user_sgprs_locs
+			.shader_data[AC_UD_TCS_OFFCHIP_LAYOUT].sgpr_idx;
+		if (layout_sgpr >= 0) {
+			back_regs[num_back_regs++] = (AgcRegEntry){
+				user_data_base_reg + (uint32_t)layout_sgpr,
+				OPENAGC_TCS_OFFCHIP_LAYOUT_PLACEHOLDER};
+		}
+		const int next_stage_pc_sgpr = ctx->rinfo->user_sgprs_locs
+			.shader_data[AC_UD_NEXT_STAGE_PC].sgpr_idx;
+		if (next_stage_pc_sgpr < 0)
+			fatal("RADV did not allocate the HS continuation-PC SGPR");
+		back_regs[num_back_regs++] = (AgcRegEntry){
+			user_data_base_reg + (uint32_t)next_stage_pc_sgpr,
+			OPENAGC_NEXT_STAGE_PC_PLACEHOLDER};
+		const struct radv_shader_info* vertex_info =
+			ctx->front_rinfo ? ctx->front_rinfo : ctx->rinfo;
+		const int vb_desc_sgpr = ctx->rinfo->user_sgprs_locs
+			.shader_data[AC_UD_VS_VERTEX_BUFFERS].sgpr_idx;
+		if (vertex_info->vs.vb_desc_usage_mask) {
+			if (vb_desc_sgpr < 0)
+				fatal("RADV did not allocate the HS vertex-buffer table SGPR");
+			back_regs[num_back_regs++] = (AgcRegEntry){
+				user_data_base_reg + (uint32_t)vb_desc_sgpr,
+				OPENAGC_VERTEX_BUFFER_TABLE_PLACEHOLDER};
+		}
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_SPI_SHADER_PGM_CHKSUM_HS, checksum};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_SPI_SHADER_PGM_CHKSUM_HS, checksum};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_SPI_SHADER_PGM_RSRC1_HS, ctx->config->rsrc1};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_SPI_SHADER_PGM_RSRC2_HS, ctx->config->rsrc2};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_SHADER_PGM_RSRC3_HS, 0x003fffffu};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_SHADER_PGM_RSRC4_HS, 0x0000ffffu};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_SHADER_PGM_LO_HS, 0};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_SHADER_PGM_HI_HS, 0};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_SHADER_PGM_LO_LS, 0};
+		back_regs[num_back_regs++] =
+			(AgcRegEntry){AGC_REG_SPI_SHADER_PGM_HI_LS, 0};
+		const AgcRegEntry hs_cx_regs[] = {
+			{AGC_REG_VGT_LS_HS_CONFIG,
+			 ctx->tess_patches |
+			 (ctx->tess_control_points << 8) |
+			 (ctx->tess_output_points << 14)},
+		};
+		if (!front_code || !front_code_dw)
+			fatal("tess-ctrl requires an executable VS front stage");
+		fprintf(stderr, "[psbc] HS executable stages: separate LS-front + HS-back\n");
+		write_shader_record(
+			ctx->front_outpath, (uint8_t)kAgcShaderBinaryTypeHsFront,
+			front_regs, ARRAY_SIZE(front_regs), NULL, 0, &specials,
+			NULL, 0, NULL, 0,
+			(const uint8_t*)front_code, front_code_dw * sizeof(uint32_t));
+		write_shader_record(
+			ctx->outpath, (uint8_t)kAgcShaderBinaryTypeHsBack,
+			back_regs, num_back_regs,
+			hs_cx_regs, ARRAY_SIZE(hs_cx_regs), &specials,
+			input_semantics, num_input_semantics,
+			output_semantics, num_output_semantics,
+			(const uint8_t*)final_code, code_size);
+	} else if (ctx->ngg) {
+		const uint32_t checksum = 0;
+		const uint32_t stage_value =
+			S_028B54_ES_EN(tess_nir
+				? V_028B54_ES_STAGE_DS : V_028B54_ES_STAGE_REAL) |
 			S_028B54_GS_EN(ctx->stage == MESA_SHADER_GEOMETRY) |
 			S_028B54_PRIMGEN_EN(1) |
 			S_028B54_MAX_PRIMGRP_IN_WAVE(2) |
@@ -817,18 +952,49 @@ static void buildshaderbinary(
 			S_028B54_PRIMGEN_PASSTHRU_EN(
 			    ctx->rinfo->is_ngg_passthrough);
 		uint32_t vert_grp_size = ctx->rinfo->ngg_info.hw_max_esverts;
+		/* The tessellator supplies DS vertices to NGG dynamically. Mesa requires
+		 * GE_CNTL.VERT_GRP_SIZE=0 for every tessellation pipeline; using ACO's
+		 * generic ES group size can form an invalid GFX10 launch group. */
+		if (tess_nir)
+			vert_grp_size = 0u;
 		/* GFX10 GE allocation checks happen after reserving a complete GS
 		 * primitive. For non-tessellation NGG, Mesa therefore programs five
 		 * fewer vertices than VGT_GS_ONCHIP_CNTL unless grouping is disabled
 		 * with 256. gfx1013 is a GFX10 target and requires the same rule. */
-		if (ctx->gfx_level == GFX10 &&
-		    ctx->stage != MESA_SHADER_TESS_EVAL &&
+		if (ctx->gfx_level == GFX10 && !tess_nir &&
 		    vert_grp_size != 256u && vert_grp_size > 5u)
 			vert_grp_size -= 5u;
 		const uint32_t ge_cntl =
 			S_03096C_PRIM_GRP_SIZE_GFX10(
 			    ctx->rinfo->ngg_info.max_gsprims) |
 			S_03096C_VERT_GRP_SIZE(vert_grp_size);
+		if (tess_nir) {
+			uint32_t tess_type = 1u;
+			if (tess_nir->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES)
+				tess_type = 0u;
+			else if (tess_nir->info.tess._primitive_mode == TESS_PRIMITIVE_QUADS)
+				tess_type = 2u;
+			uint32_t partitioning = 0u;
+			if (tess_nir->info.tess.spacing == TESS_SPACING_FRACTIONAL_ODD)
+				partitioning = 2u;
+			else if (tess_nir->info.tess.spacing == TESS_SPACING_FRACTIONAL_EVEN)
+				partitioning = 3u;
+			uint32_t topology = tess_nir->info.tess.point_mode ? 0u :
+				(tess_nir->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES
+				 ? 1u : (tess_nir->info.tess.ccw ? 3u : 2u));
+			cx_regs[num_cx_regs++] = (AgcRegEntry){
+				AGC_REG_VGT_HOS_MAX_TESS_LEVEL, 0x42800000u};
+			cx_regs[num_cx_regs++] = (AgcRegEntry){
+				AGC_REG_VGT_HOS_MIN_TESS_LEVEL, 0};
+			cx_regs[num_cx_regs++] = (AgcRegEntry){
+				AGC_REG_VGT_LS_HS_CONFIG,
+				ctx->tess_patches |
+				(ctx->tess_control_points << 8) |
+				(ctx->tess_output_points << 14)};
+			cx_regs[num_cx_regs++] = (AgcRegEntry){
+				AGC_REG_VGT_TF_PARAM,
+				tess_type | (partitioning << 2) | (topology << 5)};
+		}
 
 		cx_regs[num_cx_regs++] = (AgcRegEntry){
 			AGC_REG_SPI_SHADER_IDX_FORMAT,
@@ -924,8 +1090,29 @@ static void buildshaderbinary(
 		    "[psbc] NGG LDS layout: user_sgpr=%d sh_reg=0x%x gs_out_vertex_base=%u\n",
 		    ngg_lds_layout_sgpr, ngg_lds_layout_reg, ngg_lds_layout);
 
-		AgcRegEntry back_regs[20];
+		AgcRegEntry back_regs[24];
 		uint32_t num_back_regs = 0;
+		if (tess_nir) {
+			/* GFX9+ merged shaders receive the preserved ring descriptor
+			 * pointer in system s0:s1 through the dedicated address pair;
+			 * ordinary GS user-data registers begin at merged-wave s8. */
+			back_regs[num_back_regs++] = (AgcRegEntry){
+				AGC_REG_SPI_SHADER_USER_DATA_ADDR_LO_GS,
+				OPENAGC_RING_OFFSETS_LO_PLACEHOLDER};
+			back_regs[num_back_regs++] = (AgcRegEntry){
+				AGC_REG_SPI_SHADER_USER_DATA_ADDR_HI_GS,
+				OPENAGC_RING_OFFSETS_HI_PLACEHOLDER};
+			const int layout_sgpr =
+				ctx->rinfo->user_sgprs_locs
+					.shader_data[AC_UD_TCS_OFFCHIP_LAYOUT].sgpr_idx;
+			if (layout_sgpr < 0) {
+				fatalf("RADV did not allocate the TES offchip-layout user SGPR");
+			}
+			back_regs[num_back_regs++] = (AgcRegEntry){
+				((ctx->rinfo->user_data_0 - SI_SH_REG_OFFSET) >> 2) +
+					(uint32_t)layout_sgpr,
+				OPENAGC_TCS_OFFCHIP_LAYOUT_PLACEHOLDER};
+		}
 		back_regs[num_back_regs++] =
 			(AgcRegEntry){ngg_lds_layout_reg, ngg_lds_layout};
 		const int ngg_state_sgpr =
@@ -1106,15 +1293,31 @@ int main(int argc, char** argv) {
 		fatal("Please pass a valid shader stage");
 	}
 	if (opts.ngg && opts.stage != MESA_SHADER_VERTEX &&
+	    opts.stage != MESA_SHADER_TESS_EVAL &&
 	    opts.stage != MESA_SHADER_GEOMETRY) {
-		fatal("--ngg-front is valid only for vertex or geometry shaders");
+		fatal("--ngg-front is valid only for vertex, tess-eval, or geometry shaders");
 	}
 	if (opts.stage == MESA_SHADER_GEOMETRY &&
-	    (!opts.ngg || !opts.prevertexfile)) {
-		fatal("geometry shaders require --ngg-front and --pre-vertex");
+	    (!opts.ngg || !opts.prevertexfile ||
+	     (opts.pre_stage != MESA_SHADER_VERTEX &&
+	      opts.pre_stage != MESA_SHADER_TESS_EVAL))) {
+		fatal("geometry shaders require --ngg-front and a vertex or tess-eval pre-stage");
 	}
-	if (opts.prevertexfile && opts.stage != MESA_SHADER_GEOMETRY) {
-		fatal("--pre-vertex is valid only for geometry shaders");
+	if (opts.stage == MESA_SHADER_TESS_CTRL &&
+	    (!opts.prevertexfile || opts.pre_stage != MESA_SHADER_VERTEX ||
+	     !opts.nggfrontfile || opts.ngg)) {
+		fatal("tess-ctrl requires --pre-vertex and --merged-front");
+	}
+	if (opts.stage == MESA_SHADER_TESS_EVAL && !opts.ngg) {
+		fatal("tess-eval requires --ngg-front");
+	}
+	if (opts.prevertexfile && opts.stage != MESA_SHADER_GEOMETRY &&
+	    opts.stage != MESA_SHADER_TESS_CTRL) {
+		fatal("--pre-vertex is valid only for geometry or tess-ctrl shaders");
+	}
+	if (opts.tess_control_points == 0 || opts.tess_control_points > 32 ||
+	    opts.tess_patches == 0 || opts.tess_patches > 255) {
+		fatal("invalid tessellation control-point or patch count");
 	}
 
 	FILE* inputhandle = fopen(opts.inputfile, "rb");
@@ -1232,17 +1435,20 @@ int main(int argc, char** argv) {
 	/* Construct radv_shader_stage */
 	struct radv_shader_stage stage = {0};
 	stage.stage = opts.stage;
-	stage.next_stage = (opts.stage == MESA_SHADER_VERTEX ||
-	                    opts.stage == MESA_SHADER_GEOMETRY)
-	                       ? MESA_SHADER_FRAGMENT
-	                       : MESA_SHADER_NONE;
+	stage.next_stage = opts.stage == MESA_SHADER_TESS_CTRL
+	                       ? MESA_SHADER_TESS_EVAL
+	                       : ((opts.stage == MESA_SHADER_VERTEX ||
+	                           opts.stage == MESA_SHADER_TESS_EVAL ||
+	                           opts.stage == MESA_SHADER_GEOMETRY)
+	                              ? MESA_SHADER_FRAGMENT
+	                              : MESA_SHADER_NONE);
 	stage.spirv.data = (const char*)input;
 	stage.spirv.size = inputlen;
 	stage.entrypoint = opts.entrypoint;
 	stage.key.optimisations_disabled = !opts.optimise;
 	struct radv_shader_stage pre_stage = {0};
-	pre_stage.stage = MESA_SHADER_VERTEX;
-	pre_stage.next_stage = MESA_SHADER_GEOMETRY;
+	pre_stage.stage = opts.pre_stage;
+	pre_stage.next_stage = opts.stage;
 	pre_stage.spirv.data = (const char*)pre_input;
 	pre_stage.spirv.size = pre_inputlen;
 	pre_stage.entrypoint = opts.entrypoint;
@@ -1270,11 +1476,11 @@ int main(int argc, char** argv) {
 		nir->info.max_subgroup_size = opts.wave32 ? 32 : 64;
 	nir_shader* pre_nir = NULL;
 	if (pre_input) {
-		fprintf(stderr, "[psbc] pre-vertex SPIRV to NIR begin\n");
+		fprintf(stderr, "[psbc] pre-stage SPIRV to NIR begin\n");
 		pre_nir = radv_shader_spirv_to_nir(
 		    &compiler_info, &pre_stage, &spirv_options, false);
 		if (!pre_nir)
-			fatal("pre-vertex SPIRV to NIR compilation failed");
+			fatal("pre-stage SPIRV to NIR compilation failed");
 	}
 
 	fprintf(stderr, "[psbc] optimize NIR\n");
@@ -1364,6 +1570,7 @@ int main(int argc, char** argv) {
 
 	fprintf(stderr, "[psbc] gfx_state setup\n");
 	struct radv_graphics_state_key gfx_state = {0};
+	gfx_state.ts.patch_control_points = opts.tess_control_points;
 	for (uint32_t i = 0; i < opts.num_vertex_attributes; i++) {
 		const VertexAttributeOption* attr = &opts.vertex_attributes[i];
 		gfx_state.vi.attributes_valid |= 1u << attr->location;
@@ -1396,24 +1603,42 @@ int main(int argc, char** argv) {
 		stage.nir = nir;
 		pre_stage.nir = pre_nir;
 		struct radv_shader_stage linked[MESA_VULKAN_SHADER_STAGES] = {0};
-		linked[MESA_SHADER_VERTEX] = pre_stage;
-		linked[MESA_SHADER_GEOMETRY] = stage;
+		linked[pre_stage.stage] = pre_stage;
+		linked[opts.stage] = stage;
 		radv_nir_shader_info_link(&compiler_info, &gfx_state, linked);
-		pre_stage = linked[MESA_SHADER_VERTEX];
-		stage = linked[MESA_SHADER_GEOMETRY];
-		if (!pre_stage.info.is_ngg || !stage.info.is_ngg)
+		pre_stage = linked[pre_stage.stage];
+		stage = linked[opts.stage];
+		if (opts.stage == MESA_SHADER_TESS_CTRL) {
+			pre_stage.info.vs.as_ls = true;
+			/* RADV normally compiles an LS+HS pair monolithically and can pass
+			 * same-invocation varyings between the halves in temporary VGPRs.
+			 * AGC stores HsFront and HsBack as independently compiled programs,
+			 * so that optimization would leave store_output intrinsics in the LS
+			 * which standalone ACO cannot consume.  Force every TCS input through
+			 * LDS; radv_postprocess_nir then lowers the LS stores and HS loads to
+			 * the separate-stage memory ABI shared by both records. */
+			pre_stage.info.vs.tcs_in_out_eq = false;
+			pre_stage.info.vs.tcs_inputs_via_temp = 0;
+			pre_stage.info.vs.tcs_inputs_via_lds =
+				stage.nir->info.inputs_read;
+		}
+		if (opts.stage == MESA_SHADER_GEOMETRY &&
+		    (!pre_stage.info.is_ngg || !stage.info.is_ngg))
 			fatal("merged NGG pipeline lost ES/GS NGG shader-info state");
 		if (!pre_stage.info.merged_shader_compiled_separately ||
 		    !stage.info.merged_shader_compiled_separately)
-			fatal("PS5 NGG geometry halves did not select the separate-stage ABI");
-		fprintf(stderr, "[psbc] separate NGG halves: ES-front + GS-back\n");
+			fatal("PS5 merged halves did not select the separate-stage ABI");
+		fprintf(stderr, opts.stage == MESA_SHADER_TESS_CTRL
+		    ? "[psbc] separate HS halves: LS-front + HS-back\n"
+		    : "[psbc] separate NGG halves: ES-front + GS-back\n");
 	}
 	/* RADV normally assigns parameter-export slots while linking the
 	 * pre-raster stages with the fragment shader. psbc compiles each stage
 	 * independently, so perform the user-varying subset of that link step
 	 * here. Without it, param_exports remains zero and NGG emits only the
 	 * hardware-required dummy parameter, which the PS reads as constant 1. */
-	if (opts.stage == MESA_SHADER_VERTEX) {
+	if (opts.stage == MESA_SHADER_VERTEX ||
+	    opts.stage == MESA_SHADER_TESS_EVAL) {
 		memset(stage.info.outinfo.vs_output_param_offset,
 		       AC_EXP_PARAM_UNDEFINED,
 		       sizeof(stage.info.outinfo.vs_output_param_offset));
@@ -1434,9 +1659,19 @@ int main(int argc, char** argv) {
 	fprintf(stderr, "[psbc] declare shader args\n");
 	radv_declare_shader_args(
 	    &compiler_info, &gfx_state, &stage,
-	    pre_nir ? MESA_SHADER_VERTEX : MESA_SHADER_NONE, NULL);
+	    pre_nir ? pre_stage.stage : MESA_SHADER_NONE, NULL);
 
 	stage.nir = nir;
+	if (opts.stage == MESA_SHADER_TESS_CTRL)
+		stage.info.num_tess_patches = opts.tess_patches;
+	if (opts.stage == MESA_SHADER_TESS_EVAL) {
+		stage.info.num_tess_patches = opts.tess_patches;
+		stage.info.tes.tcs_vertices_out = opts.tess_control_points;
+	}
+	if (pre_nir && pre_stage.stage == MESA_SHADER_TESS_EVAL) {
+		pre_stage.info.num_tess_patches = opts.tess_patches;
+		pre_stage.info.tes.tcs_vertices_out = opts.tess_control_points;
+	}
 	stage.info.user_sgprs_locs = stage.args.user_sgprs_locs;
 	stage.info.inline_push_constant_mask = stage.args.ac.inline_push_const_mask;
 	if (pre_nir) {
@@ -1519,10 +1754,15 @@ int main(int argc, char** argv) {
 	    .config = &binary->config,
 	    .front_config = front_binary ? &front_binary->config : NULL,
 	    .nir = nir,
+	    .front_nir = pre_nir,
 	    .gfx_level = gfxlevel,
 	    .family = chipfamily,
 	    .stage = opts.stage,
 	    .gs_output_prim = gs_output_prim,
+	    .tess_control_points = opts.tess_control_points,
+	    .tess_output_points = opts.stage == MESA_SHADER_TESS_CTRL
+	        ? nir->info.tess.tcs_vertices_out : opts.tess_control_points,
+	    .tess_patches = opts.tess_patches,
 	    .ngg = opts.ngg,
 	};
 	buildshaderbinary(&buildctx, code, code_dw, front_code, front_code_dw);

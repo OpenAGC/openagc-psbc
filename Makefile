@@ -485,6 +485,7 @@ all: $(PSBC)
 test: $(PSBC)
 	$(SHELL) tests/test_varying_export.sh ./$(PSBC)
 	$(SHELL) tests/test_ngg_record.sh ./$(PSBC)
+	$(SHELL) tests/test_tessellation_record.sh ./$(PSBC)
 
 # Generate Mesa codegen sources
 generated: $(GENERATED_SRCS)
