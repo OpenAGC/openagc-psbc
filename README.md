@@ -12,8 +12,9 @@ exclusively — no PS4 legacy targets.
 ## Features
 
 - SPIR-V input → NIR → ACO → GCN ISA → PS5 AGC Shader Binary output
-- Vertex, Pixel (Fragment), and Compute shaders supported
+- Vertex, Geometry, Pixel (Fragment), and Compute shaders supported
 - Opt-in gfx1013 no-GS NGG lowering with GS-front/GS-back AGC records
+- Merged gfx1013 VS+GS NGG compilation for API geometry shaders
 - Target: PS5 (gfx1013/Oberon, `GFX10` + `CHIP_GFX1013`)
 - Wave32 for PS/CS, Wave64 for VS/GS
 - Built on Mesa 26.2.0 (NIR + ACO compiler infrastructure)
@@ -56,6 +57,17 @@ openagc-psbc -s vertex -f input.spv \
     --vertex-attribute 0:0:0:20:r32g32_float \
     --vertex-attribute 1:0:8:20:r32g32b32_float
 
+# Compile a gfx1013 API geometry shader as a merged VS+GS NGG program.
+# The executable is stored in the ES-front record. Real PS5 gfx1013 also
+# requires a valid GS program pair in the back record for API geometry.
+openagc-psbc -s geometry -f geometry.spv --pre-vertex vertex.spv \
+    -o geometry_back.sb --ngg-front geometry_front.sb --wave32 \
+    --vertex-attribute 0:0:0:20:r32g32_float \
+    --vertex-attribute 1:0:8:20:r32g32b32_float
+
+# API geometry record generation, deterministic raster readback, and the
+# expected physical-display output are hardware-validated on FW 5.50.
+
 # Compile a fragment shader
 openagc-psbc -s fragment -f input.spv -o output.sb
 
@@ -74,10 +86,12 @@ openagc-psbc -s vertex -f input.spv -o output.sb -vv
 default on gfx1013 and emit their corresponding hardware state. Geometry/NGG
 remains Wave64 unless `--wave32` is requested.
 
-The Wave32 NGG and fragment records are hardware-validated by OpenAGC's
-`agc_graphics.elf` on a real PS5 gfx1013. Two consecutive FW 5.50 runs
-confirmed the record bits, final PM4 state, post-draw marker, and FP16 target
-readback.
+The Wave32 NGG, geometry, and fragment records are hardware-validated by
+OpenAGC's `agc_graphics.elf` on a real PS5 gfx1013. Three consecutive FW 5.50
+geometry runs produced identical centered FP16 coverage, eight sampled
+interpolated colors, a live post-draw marker, and 1,800/1,800 completed flips.
+The physical display confirmed a centered colorful triangle on a gray
+background.
 
 ## Building
 
@@ -115,7 +129,10 @@ The regression test requires `glslangValidator` and verifies that a standalone
 gfx1013 NGG vertex compile lowers an interleaved position/color binding to
 GFX10 buffer loads, exposes the descriptor-table user SGPR, assigns parameter
 export 0, preserves all three channels of a `vec3` varying, and emits Wave32
-state for both NGG and fragment stages:
+state for both NGG and fragment stages. It also compiles a pass-through API
+geometry shader as a merged VS+GS NGG program and checks its maximum-vertex,
+output-primitive, Wave32 state, ES-front executable placement, and the
+PS5-required GS program pair:
 
 ```sh
 make test
@@ -123,6 +140,11 @@ make test
 
 This covers the RADV link-metadata path required for interpolated VS-to-PS
 values; omitting it previously produced a constant-white triangle on hardware.
+The API geometry regression validates compiler metadata and record layout,
+including unit hardware ESGS offsets, the separate 21-dword shader stride,
+and the required gfx1013 GFX10 `GE_CNTL` adjustment.
+The retained compiler regression suite passes with the FW 5.50 pass-through
+geometry fixes.
 
 ### Build notes
 
@@ -171,6 +193,10 @@ The compiler builds and runs successfully on macOS (arm64). Tested with:
   - Triangle NGG path is hardware-validated on PS5 with 1,036,800 magenta pixels
 - **Fragment shaders**: compile to valid AGC shader binary ✓
   - Simple (color passthrough): 284 bytes
+- **Geometry shaders**: merged VS+GS NGG records implemented
+  - Pass-through `triangles` to `triangle_strip` compiler fixture
+  - Deterministic FW 5.50 readback and sustained execution validated
+  - Physical-display output validated
 - **Compute shaders**: compile to valid AGC shader binary ✓
   - SSBO only: 224 bytes
   - UBO + SSBO: 284 bytes
@@ -195,3 +221,9 @@ The compiler builds and runs successfully on macOS (arm64). Tested with:
    `vulkan_resource_index` intrinsics to build minimal
    `radv_descriptor_set_layout` entries in `stage.layout`, enabling
    SSBO/UBO descriptor lowering for all shader stages
+7. **API-GS stage selection**: merged VS+GS records program
+   `VGT_SHADER_STAGES_EN.GS_EN` in addition to the no-GS NGG stage bits and
+   derive `VGT_GS_INSTANCE_CNT` from RADV's NGG metadata
+8. **gfx1013 resource model**: the standalone `ac_compiler_info` matches
+   Mesa's GFX10 allocation model (20 waves/SIMD, fixed 108 SGPRs, 512
+   physical Wave64 VGPRs, and 4-VGPR allocation granularity)

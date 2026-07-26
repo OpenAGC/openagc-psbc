@@ -28,6 +28,36 @@ record_has_bit() {
     '
 }
 
+record_has_pair() {
+    file=$1
+    register=$2
+    value=$3
+    od -An -v -t u4 "$file" | awk -v register="$register" -v value="$value" '
+        {
+            for (i = 1; i <= NF; i++) {
+                word = $i + 0
+                if (after_register && word == value)
+                    found = 1
+                after_register = (word == register)
+            }
+        }
+        END { exit found ? 0 : 1 }
+    '
+}
+
+record_has_value() {
+    file=$1
+    value=$2
+    od -An -v -t u4 "$file" | awk -v value="$value" '
+        {
+            for (i = 1; i <= NF; i++)
+                if ($i + 0 == value)
+                    found = 1
+        }
+        END { exit found ? 0 : 1 }
+    '
+}
+
 "$glslang" -V --target-env vulkan1.2 tests/varying.vert \
     -o "$tmpdir/varying.spv" >/dev/null
 "$psbc" -f "$tmpdir/varying.spv" -s vertex \
@@ -59,6 +89,85 @@ if ! record_has_bit "$tmpdir/varying_back.sb" 725 4194304; then
     exit 1
 fi
 
+"$glslang" -V --target-env vulkan1.2 tests/passthrough.geom \
+    -o "$tmpdir/passthrough.spv" >/dev/null
+"$psbc" -f "$tmpdir/passthrough.spv" -s geometry \
+    --pre-vertex "$tmpdir/varying.spv" \
+    -o "$tmpdir/geometry_back.sb" --ngg-front "$tmpdir/geometry_front.sb" \
+    --wave32 \
+    --vertex-attribute 0:0:0:20:r32g32_float \
+    --vertex-attribute 1:0:8:20:r32g32b32_float \
+    -vv >"$tmpdir/geometry.log" 2>&1
+
+if ! grep -Eq 'NGG executable stages: separate ES-front \+ GS-back' "$tmpdir/geometry.log"; then
+    echo "separate VS+GS executables were not assigned to both records" >&2
+    exit 1
+fi
+
+front_code_offset=$(od -An -j 48 -N 8 -t u8 "$tmpdir/geometry_front.sb")
+back_code_offset=$(od -An -j 48 -N 8 -t u8 "$tmpdir/geometry_back.sb")
+front_code_size=$(($(wc -c < "$tmpdir/geometry_front.sb") - front_code_offset))
+back_code_size=$(($(wc -c < "$tmpdir/geometry_back.sb") - back_code_offset))
+if [ "$front_code_size" -le 4 ] || [ "$back_code_size" -le 4 ]; then
+    echo "ES-front and GS-back records must both contain real executables" >&2
+    exit 1
+fi
+
+if ! record_has_pair "$tmpdir/geometry_back.sb" 136 0; then
+    echo "API-GS NGG record is missing the PS5-required PGM_LO_GS pair" >&2
+    exit 1
+fi
+
+if ! grep -Eq 'separate NGG halves: ES-front \+ GS-back' "$tmpdir/geometry.log"; then
+    echo "geometry shader was not compiled as separate PS5 NGG halves" >&2
+    exit 1
+fi
+
+if ! record_has_value "$tmpdir/geometry_back.sb" 1314411600; then
+    echo "missing GS-back continuation-PC user SGPR placeholder" >&2
+    exit 1
+fi
+
+# VGT_GS_MAX_VERT_OUT (0x2ce) must match max_vertices=3.
+if ! record_has_pair "$tmpdir/geometry_back.sb" 718 3; then
+    echo "missing geometry max_vertices=3 state" >&2
+    exit 1
+fi
+
+# VGT_GS_INSTANCE_CNT (0x2e4) must select one NGG GS invocation.
+if ! record_has_pair "$tmpdir/geometry_back.sb" 740 4; then
+    echo "missing geometry invocation-count state" >&2
+    exit 1
+fi
+
+# VGT_GS_OUT_PRIM_TYPE (0x29b) must select triangle strip (2).
+if ! record_has_pair "$tmpdir/geometry_back.sb" 667 2; then
+    echo "missing triangle-strip geometry output state" >&2
+    exit 1
+fi
+
+# GE_USER_VGPR_EN (0x262) remains disabled; ES LDS indexing comes from mbcnt.
+if ! record_has_pair "$tmpdir/geometry_back.sb" 610 0; then
+    echo "unexpected separate-ES user VGPR enable" >&2
+    exit 1
+fi
+
+if ! record_has_bit "$tmpdir/geometry_back.sb" 725 4194304; then
+    echo "missing Wave32 state in merged VS+GS record" >&2
+    exit 1
+fi
+
+if ! record_has_bit "$tmpdir/geometry_back.sb" 725 8388608; then
+    echo "missing VS Wave32 state in separate VS+GS record" >&2
+    exit 1
+fi
+
+# VGT_SHADER_STAGES_EN.GS_EN (bit 5) distinguishes API GS from no-GS NGG.
+if ! record_has_bit "$tmpdir/geometry_back.sb" 725 32; then
+    echo "missing API geometry-stage enable bit" >&2
+    exit 1
+fi
+
 "$glslang" -V --target-env vulkan1.2 tests/texture.frag \
     -o "$tmpdir/texture.spv" >/dev/null
 "$psbc" -f "$tmpdir/texture.spv" -s fragment \
@@ -84,3 +193,4 @@ fi
 echo "vertex fetch and varying parameter export: PASS"
 echo "texture descriptor binding and image sampling: PASS"
 echo "gfx1013 NGG and fragment Wave32 metadata: PASS"
+echo "separate gfx1013 VS+GS NGG metadata: PASS"
