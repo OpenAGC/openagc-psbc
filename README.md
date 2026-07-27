@@ -44,6 +44,48 @@ The compiler produces a binary file with the following layout:
 
 ## Usage
 
+### Runtime library
+
+`make` now produces `libopenagc_psbc.a` as well as the `psbc` CLI. Applications
+include `openagc_psbc.h` and call `openagcPsbcCompile` during pipeline creation.
+The API accepts the SPIR-V stage and entry point, Vulkan-style specialization
+constants, vertex attributes, descriptor-set bindings, push-constant size,
+color-attachment count, and the geometry/tessellation fusion context. It
+returns owned AGC shader records plus executable offsets, descriptor-table
+mappings, and user-SGPR metadata. Release output with
+`openagcPsbcFreeOutput`.
+
+The runtime entry point is thread-safe. Calls are serialized internally because
+the embedded Mesa compiler has process-global type state. Input buffers only
+need to remain valid for the duration of the call, and the output is initialized
+on both success and failure.
+
+```c
+OpenAgcPsbcPipelineContext pipeline = {
+    .color_attachment_count = 1,
+};
+OpenAgcPsbcCompileInfo info = {
+    .api_version = OPENAGC_PSBC_API_VERSION,
+    .stage = OPENAGC_PSBC_STAGE_FRAGMENT,
+    .spirv = words,
+    .spirv_size = byte_count,
+    .entry_point = "main",
+    .pipeline = &pipeline,
+    .optimize = true,
+};
+OpenAgcPsbcOutput output;
+OpenAgcPsbcResult result = openagcPsbcCompile(&info, &output);
+if (result == OPENAGC_PSBC_SUCCESS) {
+    /* Consume output.shader and output.metadata. */
+}
+openagcPsbcFreeOutput(&output);
+```
+
+`make install` installs the archive and public header using `LIBDIR` and
+`INCLUDEDIR`. The CLI is only a file/argument adapter over this same API.
+
+### Command line
+
 ```sh
 # Compile a legacy vertex shader
 openagc-psbc -s vertex -f input.spv -o output.sb
@@ -133,9 +175,23 @@ cp config.mak.example config.mak  # if no config.mak exists
 make
 ```
 
+For a Prospero archive, use the payload SDK build file:
+
+```sh
+make -f Makefile.prospero
+```
+
+The payload SDK is expected to provide libc++ headers at
+`target/include/c++/v1`. If an SDK installation keeps compatible target headers
+elsewhere, set `PROSPERO_LIBCXX_INCLUDE=/path/to/c++/v1`. The output is
+`libopenagc_psbc.prospero.a`.
+
 ## Testing
 
-The regression test requires `glslangValidator` and verifies that a standalone
+The regression tests require `glslangValidator`. They directly exercise the
+public library for VS/PS/CS compilation, specialization constants, descriptor
+and push-constant metadata, output ownership, and concurrent calls. The retained
+CLI suite also verifies that a standalone
 gfx1013 NGG vertex compile lowers an interleaved position/color binding to
 GFX10 buffer loads, exposes the descriptor-table user SGPR, assigns parameter
 export 0, preserves all three channels of a `vec3` varying, and emits Wave32

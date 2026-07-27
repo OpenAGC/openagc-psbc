@@ -1,0 +1,36 @@
+# Build the reusable runtime compiler for PS5 payload-sdk/Prospero.
+
+CONFIG := config.prospero.mak
+include Makefile
+
+# Prospero is x86-64.  Mesa's source list also contains the ARM-only BLAKE3
+# implementation for host builds, so keep that translation unit out of this
+# target and let blake3_dispatch select the portable implementation.
+PROSPERO_MESA_SRCS_C = $(filter-out src/util/blake3/blake3_neon.c,$(MESA_SRCS_C))
+PROSPERO_C_OBJS = $(PSBC_SRCS:%.c=%.prospero.o) $(PROSPERO_MESA_SRCS_C:%.c=%.prospero.o)
+PROSPERO_CPP_OBJS = $(MESA_SRCS_CPP:%.cpp=%.prospero.cpp.o)
+PROSPERO_COMPILER_OBJ = libopenagc_psbc/openagc_psbc.prospero.o
+PROSPERO_OBJS = $(PROSPERO_COMPILER_OBJ) $(PROSPERO_C_OBJS) $(PROSPERO_CPP_OBJS)
+PROSPERO_LIBRARY = libopenagc_psbc.prospero.a
+
+.PHONY: prospero clean-prospero
+.DEFAULT_GOAL := prospero
+
+prospero: $(PROSPERO_LIBRARY)
+
+$(PROSPERO_OBJS): $(GENERATED_SRCS) config.prospero.mak
+
+$(PROSPERO_COMPILER_OBJ): cmd/psbc/main.c libopenagc_psbc/openagc_psbc.h
+	$(CC) $(CFLAGS) -DOPENAGC_PSBC_LIBRARY -c $< -o $@
+
+%.prospero.o: %.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+%.prospero.cpp.o: %.cpp
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(PROSPERO_LIBRARY): $(PROSPERO_OBJS)
+	$(AR) rcs $@ $^
+
+clean-prospero:
+	rm -f $(PROSPERO_OBJS) $(PROSPERO_LIBRARY)

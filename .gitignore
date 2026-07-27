@@ -44,6 +44,7 @@ config.mak
 
 # Binary
 /psbc
+/tests/test_library
 
 # Symlinks (from opengnm-psbc)
 src
@@ -55,3 +56,4 @@ include
 *~
 .vscode/
 .idea/
+.serena/

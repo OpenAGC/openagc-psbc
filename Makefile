@@ -1,16 +1,18 @@
-# opengnm-psbc — SPIR-V to PS5 AGC Shader Binary Compiler
+# openagc-psbc — reusable SPIR-V to PS5 AGC Shader Binary compiler
 #
 # Build plan:
 # 1. Generate Mesa sources (NIR opcodes, ACO opcodes, SPIRV info, etc.) via Python scripts
 # 2. Compile all Mesa vendored sources (NIR, ACO, SPIRV, radv, util, amd/common)
-# 3. Compile psbc-specific code (cmd/psbc/main.c)
-# 4. Link into the psbc binary
+# 3. Compile the public runtime compiler library
+# 4. Link the thin psbc command-line adapter against that library
 #
 # Mesa 26.2.0 sources are vendored in src/ (symlinked from opengnm-psbc).
 
-include config.mak
+CONFIG ?= config.mak
+include $(CONFIG)
 
 PSBC = psbc
+LIBOPENAGC_PSBC = libopenagc_psbc.a
 
 # AMD register JSON files (for codegen)
 AMD_REGISTER_FILES = \
@@ -62,7 +64,6 @@ GENERATED_SRCS = \
 
 # psbc-specific sources
 PSBC_SRCS = \
-	cmd/psbc/main.c \
 	src/vulkan/runtime/vk_nir_lower_descriptor_heaps.c
 
 # Mesa C sources
@@ -477,12 +478,19 @@ MESA_SRCS_CPP = \
 	src/util/u_qsort.cpp
 
 PSBC_OBJS = $(PSBC_SRCS:%.c=%.o) $(MESA_SRCS_C:%.c=%.o) $(MESA_SRCS_CPP:%.cpp=%.o)
+COMPILER_OBJ = libopenagc_psbc/openagc_psbc.o
+CLI_OBJ = cmd/psbc/cli.o
+LIBRARY_TEST_OBJ = tests/test_library.o
+LIBRARY_TEST = tests/test_library
+LIBOPENAGC_PSBC_OBJS = $(COMPILER_OBJ) $(PSBC_OBJS)
 
-.PHONY: all clean install generated test
+.PHONY: all clean install generated test library
 
-all: $(PSBC)
+all: $(LIBOPENAGC_PSBC) $(PSBC)
+library: $(LIBOPENAGC_PSBC)
 
-test: $(PSBC)
+test: $(PSBC) $(LIBRARY_TEST)
+	$(SHELL) tests/test_library.sh ./$(LIBRARY_TEST)
 	$(SHELL) tests/test_varying_export.sh ./$(PSBC)
 	$(SHELL) tests/test_ngg_record.sh ./$(PSBC)
 	$(SHELL) tests/test_tessellation_record.sh ./$(PSBC)
@@ -491,10 +499,13 @@ test: $(PSBC)
 generated: $(GENERATED_SRCS)
 
 # have regular sources depend on generated sources
-$(PSBC_OBJS): $(GENERATED_SRCS)
+$(PSBC_OBJS) $(COMPILER_OBJ) $(CLI_OBJ) $(LIBRARY_TEST_OBJ): $(GENERATED_SRCS)
 
 # rebuild if config changes
-$(PSBC_OBJS): config.mak
+$(PSBC_OBJS) $(COMPILER_OBJ) $(CLI_OBJ) $(LIBRARY_TEST_OBJ): config.mak
+
+$(COMPILER_OBJ): cmd/psbc/main.c libopenagc_psbc/openagc_psbc.h
+	$(CC) $(CFLAGS) -DOPENAGC_PSBC_LIBRARY -c $< -o $@
 
 # generated source files
 src/amd/common/amdgfxregs.h: src/amd/registers/makeregheader.py
@@ -548,13 +559,22 @@ src/amd/common/amd_cp_packets_gfx11.h: src/amd/packets/parse_cp_pm4_table_data_j
 src/amd/common/amd_cp_packets_gfx12.h: src/amd/packets/parse_cp_pm4_table_data_json.py src/amd/packets/cp_pm4_table_data_gfx12.json src/amd/packets/pm4_it_opcodes_gfx12.h
 	$(PYTHON) src/amd/packets/parse_cp_pm4_table_data_json.py src/amd/packets/cp_pm4_table_data_gfx12.json src/amd/packets/pm4_it_opcodes_gfx12.h gfx12 packets_h > $@
 
-# linker
-$(PSBC): $(PSBC_OBJS)
-	$(LD) -o $@ $(PSBC_OBJS) $(LDFLAGS)
+# reusable compiler library and thin CLI
+$(LIBOPENAGC_PSBC): $(LIBOPENAGC_PSBC_OBJS)
+	$(AR) rcs $@ $^
+
+$(PSBC): $(CLI_OBJ) $(LIBOPENAGC_PSBC)
+	$(LD) -o $@ $(CLI_OBJ) $(LIBOPENAGC_PSBC) $(LDFLAGS)
+
+$(LIBRARY_TEST): $(LIBRARY_TEST_OBJ) $(LIBOPENAGC_PSBC)
+	$(LD) -o $@ $(LIBRARY_TEST_OBJ) $(LIBOPENAGC_PSBC) $(LDFLAGS)
 
 clean:
-	rm -f $(PSBC) $(PSBC_OBJS) $(GENERATED_SRCS)
+	rm -f $(PSBC) $(LIBOPENAGC_PSBC) $(LIBRARY_TEST) $(PSBC_OBJS) $(COMPILER_OBJ) $(CLI_OBJ) $(LIBRARY_TEST_OBJ) $(GENERATED_SRCS)
 
 install: all
 	install -d $(DESTDIR)$(BINDIR)
 	install -m 755 $(PSBC) $(DESTDIR)$(BINDIR)/
+	install -d $(DESTDIR)$(LIBDIR) $(DESTDIR)$(INCLUDEDIR)
+	install -m 644 $(LIBOPENAGC_PSBC) $(DESTDIR)$(LIBDIR)/
+	install -m 644 libopenagc_psbc/openagc_psbc.h $(DESTDIR)$(INCLUDEDIR)/
