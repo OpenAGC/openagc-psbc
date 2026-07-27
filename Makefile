@@ -507,6 +507,8 @@ $(PSBC_OBJS) $(COMPILER_OBJ) $(CLI_OBJ) $(LIBRARY_TEST_OBJ): config.mak
 $(COMPILER_OBJ): cmd/psbc/main.c libopenagc_psbc/openagc_psbc.h
 	$(CC) $(CFLAGS) -DOPENAGC_PSBC_LIBRARY -c $< -o $@
 
+$(CLI_OBJ) $(LIBRARY_TEST_OBJ): libopenagc_psbc/openagc_psbc.h
+
 # generated source files
 src/amd/common/amdgfxregs.h: src/amd/registers/makeregheader.py
 	$(PYTHON) $< $(AMD_REGISTER_FILES) > $@

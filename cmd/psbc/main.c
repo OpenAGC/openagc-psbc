@@ -1411,11 +1411,17 @@ static void fill_output_metadata(
     const PsbcLayoutStorage* layout_storage,
     const struct radv_shader_info* info,
     const struct radv_shader_args* args,
+    const nir_shader* nir,
     OpenAgcPsbcOutput* output)
 {
 	OpenAgcPsbcMetadata* metadata = &output->metadata;
 	metadata->push_constant_size = info->push_constant_size;
 	metadata->inline_push_constant_mask = info->inline_push_constant_mask;
+	if (nir->info.stage == MESA_SHADER_COMPUTE) {
+		metadata->local_size_x = nir->info.workgroup_size[0];
+		metadata->local_size_y = nir->info.workgroup_size[1];
+		metadata->local_size_z = nir->info.workgroup_size[2];
+	}
 	if (output->shader.data) {
 		const AgcShaderRecord* record = output->shader.data;
 		metadata->code_offset = (uint32_t)record->code;
@@ -1584,15 +1590,11 @@ static OpenAgcPsbcResult compile_shader_internal(
 	radv_get_nir_options(&compiler_info);
 
 	/* Construct radv_shader_stage */
-	VkSpecializationMapEntry* specialization_entries = NULL;
+	VkSpecializationMapEntry specialization_entries[
+		OPENAGC_PSBC_MAX_SPECIALIZATION_CONSTANTS];
 	VkSpecializationInfo specialization_info = {0};
 	if (opts.api_info && opts.api_info->specialization_constant_count) {
 		const uint32_t count = opts.api_info->specialization_constant_count;
-		specialization_entries = calloc(count, sizeof(*specialization_entries));
-		if (!specialization_entries) {
-			glsl_type_singleton_decref();
-			return OPENAGC_PSBC_ERROR_OUT_OF_MEMORY;
-		}
 		for (uint32_t i = 0; i < count; ++i) {
 			const OpenAgcPsbcSpecializationConstant* source =
 				&opts.api_info->specialization_constants[i];
@@ -1617,14 +1619,34 @@ static OpenAgcPsbcResult compile_shader_internal(
 	stage.spirv.data = (const char*)input;
 	stage.spirv.size = inputlen;
 	stage.entrypoint = opts.entrypoint;
-	stage.spec_info = specialization_entries ? &specialization_info : NULL;
+	stage.spec_info = specialization_info.mapEntryCount ? &specialization_info : NULL;
 	stage.key.optimisations_disabled = !opts.optimise;
+	VkSpecializationMapEntry pre_specialization_entries[
+		OPENAGC_PSBC_MAX_SPECIALIZATION_CONSTANTS];
+	VkSpecializationInfo pre_specialization_info = {0};
+	if (opts.api_info && opts.api_info->pre_specialization_constant_count) {
+		const uint32_t count = opts.api_info->pre_specialization_constant_count;
+		for (uint32_t i = 0; i < count; ++i) {
+			const OpenAgcPsbcSpecializationConstant* source =
+				&opts.api_info->pre_specialization_constants[i];
+			pre_specialization_entries[i].constantID = source->constant_id;
+			pre_specialization_entries[i].offset = source->offset;
+			pre_specialization_entries[i].size = source->size;
+		}
+		pre_specialization_info.mapEntryCount = count;
+		pre_specialization_info.pMapEntries = pre_specialization_entries;
+		pre_specialization_info.dataSize =
+			opts.api_info->pre_specialization_data_size;
+		pre_specialization_info.pData = opts.api_info->pre_specialization_data;
+	}
 	struct radv_shader_stage pre_stage = {0};
 	pre_stage.stage = opts.pre_stage;
 	pre_stage.next_stage = opts.stage;
 	pre_stage.spirv.data = (const char*)pre_input;
 	pre_stage.spirv.size = pre_inputlen;
 	pre_stage.entrypoint = opts.pre_entrypoint;
+	pre_stage.spec_info = pre_specialization_info.mapEntryCount ?
+		&pre_specialization_info : NULL;
 	pre_stage.key.optimisations_disabled = !opts.optimise;
 
 	/* SPIR-V to NIR */
@@ -1637,7 +1659,6 @@ static OpenAgcPsbcResult compile_shader_internal(
 	nir_shader* nir = radv_shader_spirv_to_nir(
 	    &compiler_info, &stage, &spirv_options, false
 	);
-	free(specialization_entries);
 	fprintf(stderr, "[psbc] SPIRV to NIR done: %p\n", (void*)nir);
 
 	if (!nir) {
@@ -1965,7 +1986,7 @@ static OpenAgcPsbcResult compile_shader_internal(
 	};
 	buildshaderbinary(&buildctx, code, code_dw, front_code, front_code_dw);
 	fill_output_metadata(pipeline, &layout_storage, &binary->info,
-	                     &stage.args, output);
+	                     &stage.args, nir, output);
 	free(front_binary);
 	free(binary);
 	ralloc_free(pre_nir);
@@ -2012,6 +2033,21 @@ static enum pipe_format api_vertex_format(OpenAgcPsbcVertexFormat format)
 	}
 }
 
+static bool valid_specialization_constants(
+    const OpenAgcPsbcSpecializationConstant* constants, uint32_t count,
+    const void* data, size_t data_size)
+{
+	if (count > OPENAGC_PSBC_MAX_SPECIALIZATION_CONSTANTS ||
+	    (count && (!constants || !data)))
+		return false;
+	for (uint32_t i = 0; i < count; ++i) {
+		if (!constants[i].size || constants[i].offset > data_size ||
+		    constants[i].size > data_size - constants[i].offset)
+			return false;
+	}
+	return true;
+}
+
 OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
     const OpenAgcPsbcCompileInfo* compile_info, OpenAgcPsbcOutput* output)
 {
@@ -2033,19 +2069,19 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 	    (pipeline->descriptor_binding_count && !pipeline->descriptor_bindings) ||
 	    pipeline->push_constant_size > 256u ||
 	    pipeline->color_attachment_count > 8u ||
-	    compile_info->specialization_constant_count >
-	        OPENAGC_PSBC_MAX_SPECIALIZATION_CONSTANTS ||
-	    (compile_info->specialization_constant_count &&
-	     (!compile_info->specialization_constants ||
-	      !compile_info->specialization_data)))
+	    !valid_specialization_constants(
+	        compile_info->specialization_constants,
+	        compile_info->specialization_constant_count,
+	        compile_info->specialization_data,
+	        compile_info->specialization_data_size) ||
+	    !valid_specialization_constants(
+	        compile_info->pre_specialization_constants,
+	        compile_info->pre_specialization_constant_count,
+	        compile_info->pre_specialization_data,
+	        compile_info->pre_specialization_data_size))
 		return OPENAGC_PSBC_ERROR_INVALID_ARGUMENT;
-	for (uint32_t i = 0; i < compile_info->specialization_constant_count; ++i) {
-		const OpenAgcPsbcSpecializationConstant* constant =
-			&compile_info->specialization_constants[i];
-		if (!constant->size || constant->offset > compile_info->specialization_data_size ||
-		    constant->size > compile_info->specialization_data_size - constant->offset)
-			return OPENAGC_PSBC_ERROR_INVALID_ARGUMENT;
-	}
+	if (compile_info->pre_specialization_constant_count && !compile_info->pre_spirv)
+		return OPENAGC_PSBC_ERROR_INVALID_ARGUMENT;
 
 	CmdOptions opts = {
 		.entrypoint = compile_info->entry_point,

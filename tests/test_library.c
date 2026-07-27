@@ -129,6 +129,9 @@ static void test_resources(const uint32_t *spirv, size_t size)
     assert(output.metadata.descriptor_mappings[0].binding == 3);
     assert(output.metadata.descriptor_mappings[0].byte_stride == 16);
     assert(output.metadata.push_constant_size == 4);
+    assert(output.metadata.local_size_x == 1);
+    assert(output.metadata.local_size_y == 1);
+    assert(output.metadata.local_size_z == 1);
     bool found_set = false, found_push = false;
     for (uint32_t i = 0; i < output.metadata.user_sgpr_count; ++i) {
         found_set |= output.metadata.user_sgprs[i].kind ==
@@ -195,22 +198,70 @@ static void test_concurrent_compile(const uint32_t *spirv, size_t size)
     }
 }
 
+static void test_pre_stage_specialization(const uint32_t *vertex,
+                                          size_t vertex_size,
+                                          const uint32_t *geometry,
+                                          size_t geometry_size)
+{
+    const OpenAgcPsbcPipelineContext pipeline = {
+        .color_attachment_count = 1,
+        .enable_ngg = true,
+        .wave32 = true,
+    };
+    const OpenAgcPsbcSpecializationConstant constant = {7, 0, sizeof(float)};
+    float values[] = {0.5f, 0.75f};
+    OpenAgcPsbcOutput outputs[2] = {0};
+    for (uint32_t i = 0; i < 2; ++i) {
+        const OpenAgcPsbcCompileInfo info = {
+            .api_version = OPENAGC_PSBC_API_VERSION,
+            .stage = OPENAGC_PSBC_STAGE_GEOMETRY,
+            .spirv = geometry,
+            .spirv_size = geometry_size,
+            .entry_point = "main",
+            .pre_stage = OPENAGC_PSBC_STAGE_VERTEX,
+            .pre_spirv = vertex,
+            .pre_spirv_size = vertex_size,
+            .pre_entry_point = "main",
+            .pre_specialization_constants = &constant,
+            .pre_specialization_constant_count = 1,
+            .pre_specialization_data = &values[i],
+            .pre_specialization_data_size = sizeof(values[i]),
+            .pipeline = &pipeline,
+            .optimize = true,
+        };
+        assert(openagcPsbcCompile(&info, &outputs[i]) == OPENAGC_PSBC_SUCCESS);
+        validate_record(&outputs[i]);
+        assert(outputs[i].front_shader.data && outputs[i].front_shader.size);
+    }
+    assert(outputs[0].front_shader.size != outputs[1].front_shader.size ||
+           memcmp(outputs[0].front_shader.data, outputs[1].front_shader.data,
+                  outputs[0].front_shader.size) != 0);
+    openagcPsbcFreeOutput(&outputs[0]);
+    openagcPsbcFreeOutput(&outputs[1]);
+}
+
 int main(int argc, char **argv)
 {
-    assert(argc == 4);
+    assert(argc == 6);
     OpenAgcPsbcOutput output;
     memset(&output, 0xa5, sizeof(output));
     assert(openagcPsbcCompile(NULL, &output) ==
            OPENAGC_PSBC_ERROR_INVALID_ARGUMENT);
     assert(output.shader.data == NULL && output.front_shader.data == NULL);
-    size_t vertex_size, fragment_size, compute_size;
+    size_t vertex_size, fragment_size, compute_size, pre_vertex_size, geometry_size;
     uint32_t *vertex = read_spirv(argv[1], &vertex_size);
     uint32_t *fragment = read_spirv(argv[2], &fragment_size);
     uint32_t *compute = read_spirv(argv[3], &compute_size);
+    uint32_t *pre_vertex = read_spirv(argv[4], &pre_vertex_size);
+    uint32_t *geometry = read_spirv(argv[5], &geometry_size);
     test_vertex(vertex, vertex_size);
     test_specialization(fragment, fragment_size);
     test_resources(compute, compute_size);
     test_concurrent_compile(compute, compute_size);
+    test_pre_stage_specialization(pre_vertex, pre_vertex_size,
+                                  geometry, geometry_size);
+    free(geometry);
+    free(pre_vertex);
     free(compute);
     free(fragment);
     free(vertex);

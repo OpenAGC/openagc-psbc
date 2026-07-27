@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define OPENAGC_PSBC_API_VERSION 1u
+#define OPENAGC_PSBC_API_VERSION 3u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_SETS 8u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS 128u
 #define OPENAGC_PSBC_MAX_VERTEX_ATTRIBUTES 32u
@@ -106,6 +106,10 @@ typedef struct OpenAgcPsbcCompileInfo {
     const uint32_t *pre_spirv;
     size_t pre_spirv_size;
     const char *pre_entry_point;
+    const OpenAgcPsbcSpecializationConstant *pre_specialization_constants;
+    uint32_t pre_specialization_constant_count;
+    const void *pre_specialization_data;
+    size_t pre_specialization_data_size;
     const OpenAgcPsbcSpecializationConstant *specialization_constants;
     uint32_t specialization_constant_count;
     const void *specialization_data;
@@ -157,6 +161,9 @@ typedef struct OpenAgcPsbcMetadata {
     uint32_t code_size;
     uint32_t front_code_offset;
     uint32_t front_code_size;
+    uint32_t local_size_x;
+    uint32_t local_size_y;
+    uint32_t local_size_z;
 } OpenAgcPsbcMetadata;
 
 typedef struct OpenAgcPsbcOutput {

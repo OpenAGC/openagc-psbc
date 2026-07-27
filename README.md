@@ -55,6 +55,13 @@ returns owned AGC shader records plus executable offsets, descriptor-table
 mappings, and user-SGPR metadata. Release output with
 `openagcPsbcFreeOutput`.
 
+API version 3 carries independent specialization maps and data for both the
+primary stage and an optional fused pre-stage. This preserves Vulkan semantics
+for VS+GS, VS+TCS, and TES+GS compilation instead of applying one stage's
+specialization values to both modules. Compute results also report the resolved
+`local_size_x/y/z` after SPIR-V specialization so command emitters can program
+the gfx1013 thread dimensions without reparsing the module.
+
 The runtime entry point is thread-safe. Calls are serialized internally because
 the embedded Mesa compiler has process-global type state. Input buffers only
 need to remain valid for the duration of the call, and the output is initialized
@@ -186,11 +193,19 @@ The payload SDK is expected to provide libc++ headers at
 elsewhere, set `PROSPERO_LIBCXX_INCLUDE=/path/to/c++/v1`. The output is
 `libopenagc_psbc.prospero.a`.
 
+The companion `pacbrew-repo` provides these target headers and runtime archives
+through its `ps5-payload-libcxx` recipe (`libcxx/PKGBUILD`), which builds
+libunwind, libc++abi, and libc++ into the payload SDK target prefix. A source
+checkout of that repository is a package recipe; run its documented pacbrew
+build/install flow so the files are present in the SDK before linking a final
+PS5 application.
+
 ## Testing
 
 The regression tests require `glslangValidator`. They directly exercise the
 public library for VS/PS/CS compilation, specialization constants, descriptor
-and push-constant metadata, output ownership, and concurrent calls. The retained
+and push-constant metadata, independent fused pre-stage specialization, output
+ownership, and concurrent calls. The retained
 CLI suite also verifies that a standalone
 gfx1013 NGG vertex compile lowers an interleaved position/color binding to
 GFX10 buffer loads, exposes the descriptor-table user SGPR, assigns parameter
