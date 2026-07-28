@@ -46,10 +46,6 @@ config.mak
 /psbc
 /tests/test_library
 
-# Symlinks (from opengnm-psbc)
-src
-include
-
 # Editor / OS
 .DS_Store
 *.swp

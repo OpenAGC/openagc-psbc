@@ -4,13 +4,14 @@ BINDIR ?=/user/homebrew/bin
 LIBDIR ?=/user/homebrew/lib
 INCLUDEDIR ?=/user/homebrew/include
 OPENAGC_INCLUDE ?= ../OpenAGC/include
+VULKAN_INCLUDE ?= ../Vulkan-Headers/include
 PROSPERO_LIBCXX_INCLUDE ?= $(PS5_PAYLOAD_SDK)/target/include/c++/v1
 
 SHARED_FLAGS = \
 	-Iinclude/ \
 	-Ilibopenagc_psbc \
 	-I$(OPENAGC_INCLUDE) \
-	-I../Vulkan-Headers/include \
+	-I$(VULKAN_INCLUDE) \
 	-Isrc/ -Isrc/amd -Isrc/amd/common -Isrc/amd/common/nir \
 	-Isrc/amd/compiler -Isrc/amd/compiler/instruction_selection \
 	-Isrc/amd/vulkan -Isrc/amd/vulkan/meta -Isrc/amd/vulkan/tools \

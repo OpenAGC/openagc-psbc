@@ -6,7 +6,7 @@
 # 3. Compile the public runtime compiler library
 # 4. Link the thin psbc command-line adapter against that library
 #
-# Mesa 26.2.0 sources are vendored in src/ (symlinked from opengnm-psbc).
+# Mesa 26.2.0 sources are vendored directly in src/.
 
 CONFIG ?= config.mak
 include $(CONFIG)
@@ -60,7 +60,9 @@ GENERATED_SRCS = \
 	src/compiler/builtin_types.c \
 	src/vulkan/util/vk_struct_type_cast.h \
 	src/amd/common/amd_cp_packets_gfx11.h \
-	src/amd/common/amd_cp_packets_gfx12.h
+	src/amd/common/amd_cp_packets_gfx12.h \
+	src/amd/common/gfx10_format_table.c \
+	src/util/format_srgb.c
 
 # psbc-specific sources
 PSBC_SRCS = \
@@ -381,7 +383,6 @@ MESA_SRCS_C = \
 	src/util/float8.c \
 	src/util/format/u_format.c \
 	src/util/format/u_format_table.c \
-	src/util/format/u_format_pack.c \
 	src/util/format/u_format_unpack_neon.c \
 	src/util/format/u_format_zs.c \
 	src/util/format/u_format_bptc.c \
@@ -563,6 +564,10 @@ src/amd/common/amd_cp_packets_gfx11.h: src/amd/packets/parse_cp_pm4_table_data_j
 	$(PYTHON) src/amd/packets/parse_cp_pm4_table_data_json.py src/amd/packets/cp_pm4_table_data_gfx11.json src/amd/packets/pm4_it_opcodes_gfx11.h gfx11 packets_h > $@
 src/amd/common/amd_cp_packets_gfx12.h: src/amd/packets/parse_cp_pm4_table_data_json.py src/amd/packets/cp_pm4_table_data_gfx12.json src/amd/packets/pm4_it_opcodes_gfx12.h
 	$(PYTHON) src/amd/packets/parse_cp_pm4_table_data_json.py src/amd/packets/cp_pm4_table_data_gfx12.json src/amd/packets/pm4_it_opcodes_gfx12.h gfx12 packets_h > $@
+src/amd/common/gfx10_format_table.c: src/amd/common/gfx10_format_table.py src/util/format/u_format.yaml src/amd/registers/gfx10-rsrc.json src/amd/registers/gfx11-rsrc.json
+	$(PYTHON) src/amd/common/gfx10_format_table.py src/util/format/u_format.yaml src/amd/registers/gfx10-rsrc.json src/amd/registers/gfx11-rsrc.json > $@
+src/util/format_srgb.c: src/util/format_srgb.py
+	$(PYTHON) $< > $@
 
 # reusable compiler library and thin CLI
 $(LIBOPENAGC_PSBC): $(LIBOPENAGC_PSBC_OBJS)

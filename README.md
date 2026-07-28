@@ -206,7 +206,7 @@ You need:
 - GNU Make
 - Python 3 with py3-mako and py3-yaml packages
 - [openagc](../openagc) headers (for the AGC shader record format types)
-- Mesa 26.2.0 sources (vendored in `src/`, symlinked from opengnm-psbc)
+- Mesa 26.2.0 sources vendored directly in `src/`
 
 ### Build steps
 
@@ -233,6 +233,10 @@ For a Prospero archive, use the payload SDK build file:
 ```sh
 make -f Makefile.prospero
 ```
+
+`OPENAGC_INCLUDE` and `VULKAN_INCLUDE` can point to installed OpenAGC and
+Vulkan-Headers include directories when sibling source checkouts are not
+present.
 
 The payload SDK is expected to provide libc++ headers at
 `target/include/c++/v1`. If an SDK installation keeps compatible target headers
@@ -306,16 +310,9 @@ geometry fixes.
 - **Mesa 26.2.0** — NIR, SPIRV-to-NIR, ACO, radv shader info (vendored in `src/`)
 - **openagc** — AGC shader record format types (`AgcShaderRecord`, `agc_re.h`, etc.)
 
-## Relationship to opengnm-psbc
-
-This project shares the Mesa 26.2.0 vendored sources with opengnm-psbc
-(via symlink). The compilation pipeline (SPIRV→NIR→ACO→GCN ISA) is identical.
-The difference is the output packaging:
-
-- **opengnm-psbc** outputs PS4 GNM shader binary format (`GnmShaderFileHeader`,
-  `GnmVsShader`, `GnmPsShader`, CRC32 validation)
-- **openagc-psbc** outputs PS5 AGC shader binary format (`AgcShaderRecord`,
-  SH/CX register blocks, no CRC32)
+The Mesa compiler sources and required generated stubs are tracked in this
+repository. Source archives therefore build without sibling repositories,
+symlinks, submodules, or moving external compiler checkouts.
 
 ## License
 
