@@ -56,7 +56,14 @@ mappings, user-SGPR metadata, and the pipeline-specific tessellation layout
 inputs needed by OpenAGC. Release output with
 `openagcPsbcFreeOutput`.
 
-API version 7 carries independent specialization maps and data for the primary
+API version 8 adds per-attribute vertex/instance input rate and divisor state.
+Instance-rate attributes use RADV's gfx1013 vertex-input lowering, including
+constant divisors and base-instance addition, so the result does not depend on
+a Vulkan-specific descriptor convention. Vertex-rate attributes require a
+zero divisor field; instance-rate divisor zero is preserved for consumers that
+separately expose and qualify zero-divisor semantics.
+
+API version 7 added independent specialization maps and data for the primary
 stage, an optional fused pre-stage, and an optional adjacent tessellation
 interface stage. This preserves Vulkan semantics for VS+GS, VS+TCS, and TES+GS
 compilation instead of applying one stage's specialization values to multiple
@@ -70,6 +77,14 @@ separately compiled gfx1013 merged stages. Consumers must populate that table
 with the low 32-bit GPU address of each bound set and program the reported
 register before a draw; treating it as a direct set pointer leaves the merged
 shader reading the unmapped `0x2_00000000` base address.
+
+Version 9 reports the draw-index user SGPR alongside the existing base-vertex
+and start-instance metadata. Vulkan consumers can therefore program
+`gl_DrawID`, `gl_BaseVertex`, and `gl_BaseInstance` for direct and indirect
+draws without relying on a fixed shader ABI. Metadata follows RADV's compact
+user-data order exactly: base vertex, optional draw index, then optional start
+instance. A combined-builtin regression locks this ordering because swapping
+the latter two makes DrawID and BaseInstance overwrite one another.
 
 The linker marks the TCS/TES boundary before RADV lowers stage I/O to VRAM.
 This selects the compact linked-location mapping in both separately emitted

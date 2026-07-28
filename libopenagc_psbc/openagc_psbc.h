@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define OPENAGC_PSBC_API_VERSION 7u
+#define OPENAGC_PSBC_API_VERSION 9u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_SETS 8u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS 128u
 #define OPENAGC_PSBC_MAX_VERTEX_ATTRIBUTES 32u
@@ -75,12 +75,19 @@ typedef struct OpenAgcPsbcDescriptorBinding {
     uint32_t array_size;
 } OpenAgcPsbcDescriptorBinding;
 
+typedef enum OpenAgcPsbcVertexInputRate {
+    OPENAGC_PSBC_VERTEX_INPUT_RATE_VERTEX = 0,
+    OPENAGC_PSBC_VERTEX_INPUT_RATE_INSTANCE = 1,
+} OpenAgcPsbcVertexInputRate;
+
 typedef struct OpenAgcPsbcVertexAttribute {
     uint32_t location;
     uint32_t binding;
     uint32_t offset;
     uint32_t stride;
     OpenAgcPsbcVertexFormat format;
+    OpenAgcPsbcVertexInputRate input_rate;
+    uint32_t divisor;
 } OpenAgcPsbcVertexAttribute;
 
 typedef struct OpenAgcPsbcPipelineContext {
@@ -140,7 +147,8 @@ typedef enum OpenAgcPsbcUserSgprKind {
     OPENAGC_PSBC_USER_SGPR_VERTEX_BUFFER_TABLE,
     OPENAGC_PSBC_USER_SGPR_BASE_VERTEX,
     OPENAGC_PSBC_USER_SGPR_START_INSTANCE,
-    OPENAGC_PSBC_USER_SGPR_INDIRECT_DESCRIPTOR_SETS
+    OPENAGC_PSBC_USER_SGPR_INDIRECT_DESCRIPTOR_SETS,
+    OPENAGC_PSBC_USER_SGPR_DRAW_INDEX
 } OpenAgcPsbcUserSgprKind;
 
 typedef struct OpenAgcPsbcUserSgpr {

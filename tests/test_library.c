@@ -40,8 +40,22 @@ static void validate_record(const OpenAgcPsbcOutput *output)
 static void test_vertex(const uint32_t *spirv, size_t size)
 {
     const OpenAgcPsbcVertexAttribute attributes[] = {
-        {0, 0, 0, 20, OPENAGC_PSBC_VERTEX_FORMAT_R32G32_SFLOAT},
-        {1, 0, 8, 20, OPENAGC_PSBC_VERTEX_FORMAT_R32G32B32_SFLOAT},
+        {
+            .location = 0,
+            .binding = 0,
+            .offset = 0,
+            .stride = 8,
+            .format = OPENAGC_PSBC_VERTEX_FORMAT_R32G32_SFLOAT,
+        },
+        {
+            .location = 1,
+            .binding = 1,
+            .offset = 0,
+            .stride = 12,
+            .format = OPENAGC_PSBC_VERTEX_FORMAT_R32G32B32_SFLOAT,
+            .input_rate = OPENAGC_PSBC_VERTEX_INPUT_RATE_INSTANCE,
+            .divisor = 2,
+        },
     };
     const OpenAgcPsbcPipelineContext pipeline = {
         .vertex_attributes = attributes,
@@ -60,11 +74,16 @@ static void test_vertex(const uint32_t *spirv, size_t size)
     OpenAgcPsbcOutput output = {0};
     assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
     validate_record(&output);
-    bool found_vertex_table = false;
+    bool found_vertex_table = false, found_start_instance = false;
     for (uint32_t i = 0; i < output.metadata.user_sgpr_count; ++i)
-        found_vertex_table |= output.metadata.user_sgprs[i].kind ==
-            OPENAGC_PSBC_USER_SGPR_VERTEX_BUFFER_TABLE;
+        if (output.metadata.user_sgprs[i].kind ==
+            OPENAGC_PSBC_USER_SGPR_VERTEX_BUFFER_TABLE)
+            found_vertex_table = true;
+        else if (output.metadata.user_sgprs[i].kind ==
+                 OPENAGC_PSBC_USER_SGPR_START_INSTANCE)
+            found_start_instance = true;
     assert(found_vertex_table);
+    assert(found_start_instance);
     openagcPsbcFreeOutput(&output);
     assert(!output.shader.data && output.shader.size == 0);
 }
@@ -142,6 +161,46 @@ static void test_resources(const uint32_t *spirv, size_t size)
             OPENAGC_PSBC_USER_SGPR_INLINE_PUSH_CONSTANT;
     }
     assert(found_set && found_push);
+    openagcPsbcFreeOutput(&output);
+}
+
+static void test_draw_parameters(const uint32_t *spirv, size_t size)
+{
+    const OpenAgcPsbcPipelineContext pipeline = {
+        .color_attachment_count = 1,
+    };
+    const OpenAgcPsbcCompileInfo info = {
+        .api_version = OPENAGC_PSBC_API_VERSION,
+        .stage = OPENAGC_PSBC_STAGE_VERTEX,
+        .spirv = spirv,
+        .spirv_size = size,
+        .entry_point = "main",
+        .pipeline = &pipeline,
+        .optimize = true,
+    };
+    OpenAgcPsbcOutput output = {0};
+    uint32_t base_vertex = UINT32_MAX;
+    uint32_t start_instance = UINT32_MAX;
+    uint32_t draw_index = UINT32_MAX;
+
+    assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
+    validate_record(&output);
+    for (uint32_t i = 0; i < output.metadata.user_sgpr_count; ++i) {
+        const OpenAgcPsbcUserSgpr *sgpr = &output.metadata.user_sgprs[i];
+        if (sgpr->kind == OPENAGC_PSBC_USER_SGPR_BASE_VERTEX) {
+            assert(sgpr->dword_count == 1);
+            base_vertex = sgpr->register_offset;
+        } else if (sgpr->kind == OPENAGC_PSBC_USER_SGPR_START_INSTANCE) {
+            assert(sgpr->dword_count == 1);
+            start_instance = sgpr->register_offset;
+        } else if (sgpr->kind == OPENAGC_PSBC_USER_SGPR_DRAW_INDEX) {
+            assert(sgpr->dword_count == 1);
+            draw_index = sgpr->register_offset;
+        }
+    }
+    assert(base_vertex != UINT32_MAX);
+    assert(draw_index == base_vertex + 1);
+    assert(start_instance == draw_index + 1);
     openagcPsbcFreeOutput(&output);
 }
 
@@ -422,7 +481,7 @@ static void test_tessellation_linked_locations(
 
 int main(int argc, char **argv)
 {
-    assert(argc == 11);
+    assert(argc == 12);
     OpenAgcPsbcOutput output;
     memset(&output, 0xa5, sizeof(output));
     assert(openagcPsbcCompile(NULL, &output) ==
@@ -431,6 +490,7 @@ int main(int argc, char **argv)
     size_t vertex_size, fragment_size, compute_size, pre_vertex_size;
     size_t geometry_size, tess_vertex_size, tess_control_size;
     size_t tess_evaluation_size, linked_control_size, linked_evaluation_size;
+    size_t draw_parameters_size;
     uint32_t *vertex = read_spirv(argv[1], &vertex_size);
     uint32_t *fragment = read_spirv(argv[2], &fragment_size);
     uint32_t *compute = read_spirv(argv[3], &compute_size);
@@ -442,6 +502,7 @@ int main(int argc, char **argv)
     uint32_t *linked_control = read_spirv(argv[9], &linked_control_size);
     uint32_t *linked_evaluation =
         read_spirv(argv[10], &linked_evaluation_size);
+    uint32_t *draw_parameters = read_spirv(argv[11], &draw_parameters_size);
     test_vertex(vertex, vertex_size);
     test_specialization(fragment, fragment_size);
     test_resources(compute, compute_size);
@@ -455,6 +516,8 @@ int main(int argc, char **argv)
     test_tessellation_linked_locations(
         vertex, vertex_size, linked_control, linked_control_size,
         linked_evaluation, linked_evaluation_size);
+    test_draw_parameters(draw_parameters, draw_parameters_size);
+    free(draw_parameters);
     free(linked_evaluation);
     free(linked_control);
     free(tess_evaluation);

@@ -16,8 +16,9 @@ trap 'rm -rf "$tmpdir"' EXIT HUP INT TERM
 "$compiler" -V tests/tessellation_position.tese -o "$tmpdir/tess_evaluation.spv" >/dev/null
 "$compiler" -V tests/tessellation.tesc -o "$tmpdir/linked_control.spv" >/dev/null
 "$compiler" -V tests/tessellation.tese -o "$tmpdir/linked_evaluation.spv" >/dev/null
+"$compiler" -V tests/library_draw_parameters.vert -o "$tmpdir/draw_parameters.spv" >/dev/null
 "$test_binary" "$tmpdir/vertex.spv" "$tmpdir/fragment.spv" \
     "$tmpdir/compute.spv" "$tmpdir/pre_vertex.spv" "$tmpdir/geometry.spv" \
     "$tmpdir/tess_vertex.spv" "$tmpdir/tess_control.spv" \
     "$tmpdir/tess_evaluation.spv" "$tmpdir/linked_control.spv" \
-    "$tmpdir/linked_evaluation.spv"
+    "$tmpdir/linked_evaluation.spv" "$tmpdir/draw_parameters.spv"

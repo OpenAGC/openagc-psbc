@@ -307,6 +307,8 @@ typedef struct {
 	uint32_t offset;
 	uint32_t stride;
 	enum pipe_format format;
+	OpenAgcPsbcVertexInputRate input_rate;
+	uint32_t divisor;
 } VertexAttributeOption;
 
 typedef struct {
@@ -1562,6 +1564,9 @@ static void fill_output_metadata(
 		if (args->ac.base_vertex.used)
 			add_user_sgpr(metadata, OPENAGC_PSBC_USER_SGPR_BASE_VERTEX,
 			              0, register_offset++, 1);
+		if (args->ac.draw_id.used)
+			add_user_sgpr(metadata, OPENAGC_PSBC_USER_SGPR_DRAW_INDEX,
+			              0, register_offset++, 1);
 		if (args->ac.start_instance.used)
 			add_user_sgpr(metadata, OPENAGC_PSBC_USER_SGPR_START_INSTANCE,
 			              0, register_offset, 1);
@@ -1977,6 +1982,11 @@ static OpenAgcPsbcResult compile_shader_internal(
 		gfx_state.vi.vertex_attribute_formats[attr->location] =
 			(uint8_t)attr->format;
 		gfx_state.vi.vertex_binding_align[attr->binding] = 4;
+		if (attr->input_rate == OPENAGC_PSBC_VERTEX_INPUT_RATE_INSTANCE) {
+			gfx_state.vi.instance_rate_inputs |= 1u << attr->location;
+			gfx_state.vi.instance_rate_divisors[attr->location] =
+				attr->divisor;
+		}
 	}
 	const uint32_t color_attachment_count = pipeline &&
 		pipeline->color_attachment_count ? pipeline->color_attachment_count : 1;
@@ -2400,8 +2410,13 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 		dest->stride = source->stride;
 		dest->format = api_vertex_format(source->format);
 		if (dest->format == PIPE_FORMAT_NONE || dest->location >= MAX_VERTEX_ATTRIBS ||
-		    dest->binding >= MAX_VBS || dest->stride > 0x3fffu)
+		    dest->binding >= MAX_VBS || dest->stride > 0x3fffu ||
+		    source->input_rate > OPENAGC_PSBC_VERTEX_INPUT_RATE_INSTANCE ||
+		    (source->input_rate == OPENAGC_PSBC_VERTEX_INPUT_RATE_VERTEX &&
+		     source->divisor != 0u))
 			return OPENAGC_PSBC_ERROR_INVALID_ARGUMENT;
+		dest->input_rate = source->input_rate;
+		dest->divisor = source->divisor;
 	}
 	opts.num_vertex_attributes = pipeline->vertex_attribute_count;
 
