@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define OPENAGC_PSBC_API_VERSION 3u
+#define OPENAGC_PSBC_API_VERSION 7u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_SETS 8u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS 128u
 #define OPENAGC_PSBC_MAX_VERTEX_ATTRIBUTES 32u
@@ -110,6 +110,15 @@ typedef struct OpenAgcPsbcCompileInfo {
     uint32_t pre_specialization_constant_count;
     const void *pre_specialization_data;
     size_t pre_specialization_data_size;
+    /* Optional adjacent tessellation stage used only for interface linking. */
+    OpenAgcPsbcStage interface_stage;
+    const uint32_t *interface_spirv;
+    size_t interface_spirv_size;
+    const char *interface_entry_point;
+    const OpenAgcPsbcSpecializationConstant *interface_specialization_constants;
+    uint32_t interface_specialization_constant_count;
+    const void *interface_specialization_data;
+    size_t interface_specialization_data_size;
     const OpenAgcPsbcSpecializationConstant *specialization_constants;
     uint32_t specialization_constant_count;
     const void *specialization_data;
@@ -130,7 +139,8 @@ typedef enum OpenAgcPsbcUserSgprKind {
     OPENAGC_PSBC_USER_SGPR_INLINE_PUSH_CONSTANT,
     OPENAGC_PSBC_USER_SGPR_VERTEX_BUFFER_TABLE,
     OPENAGC_PSBC_USER_SGPR_BASE_VERTEX,
-    OPENAGC_PSBC_USER_SGPR_START_INSTANCE
+    OPENAGC_PSBC_USER_SGPR_START_INSTANCE,
+    OPENAGC_PSBC_USER_SGPR_INDIRECT_DESCRIPTOR_SETS
 } OpenAgcPsbcUserSgprKind;
 
 typedef struct OpenAgcPsbcUserSgpr {
@@ -164,6 +174,14 @@ typedef struct OpenAgcPsbcMetadata {
     uint32_t local_size_x;
     uint32_t local_size_y;
     uint32_t local_size_z;
+    uint32_t tessellation_patch_count;
+    uint32_t tessellation_input_control_points;
+    uint32_t tessellation_output_control_points;
+    uint32_t tessellation_vertex_output_count;
+    uint32_t tessellation_control_output_count;
+    uint32_t tessellation_primitive_mode;
+    uint32_t tessellation_reads_factors;
+    uint32_t tessellation_lds_size;
 } OpenAgcPsbcMetadata;
 
 typedef struct OpenAgcPsbcOutput {
@@ -178,8 +196,10 @@ typedef struct OpenAgcPsbcOutput {
  * type system used by this build is process-global.
  *
  * On every return with a non-NULL output, output is initialized.  A successful
- * result owns shader.data and, when present, front_shader.data.  Release both
- * with openagcPsbcFreeOutput.  Inputs need only remain valid for this call.
+ * result owns shader.data and, when present, front_shader.data.  The optional
+ * interface stage participates in tessellation I/O linking but does not emit
+ * another executable.  Release both outputs with openagcPsbcFreeOutput.
+ * Inputs need only remain valid for this call.
  */
 OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
     const OpenAgcPsbcCompileInfo *compile_info,

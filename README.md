@@ -52,15 +52,46 @@ The API accepts the SPIR-V stage and entry point, Vulkan-style specialization
 constants, vertex attributes, descriptor-set bindings, push-constant size,
 color-attachment count, and the geometry/tessellation fusion context. It
 returns owned AGC shader records plus executable offsets, descriptor-table
-mappings, and user-SGPR metadata. Release output with
+mappings, user-SGPR metadata, and the pipeline-specific tessellation layout
+inputs needed by OpenAGC. Release output with
 `openagcPsbcFreeOutput`.
 
-API version 3 carries independent specialization maps and data for both the
-primary stage and an optional fused pre-stage. This preserves Vulkan semantics
-for VS+GS, VS+TCS, and TES+GS compilation instead of applying one stage's
-specialization values to both modules. Compute results also report the resolved
+API version 7 carries independent specialization maps and data for the primary
+stage, an optional fused pre-stage, and an optional adjacent tessellation
+interface stage. This preserves Vulkan semantics for VS+GS, VS+TCS, and TES+GS
+compilation instead of applying one stage's specialization values to multiple
+modules. The interface module is lowered and linked with the executable stages
+so TCS outputs and TES inputs use the same offchip locations, but it does not
+produce another executable or shader record. Supported interface pairs are
+TCS+TES, TES+TCS, and TCS+TES+GS.
+
+Version 7 also reports RADV's indirect descriptor-set-table user SGPR for
+separately compiled gfx1013 merged stages. Consumers must populate that table
+with the low 32-bit GPU address of each bound set and program the reported
+register before a draw; treating it as a direct set pointer leaves the merged
+shader reading the unmapped `0x2_00000000` base address.
+
+The linker marks the TCS/TES boundary before RADV lowers stage I/O to VRAM.
+This selects the compact linked-location mapping in both separately emitted
+executables; merely merging late shader metadata is not sufficient because
+memory offsets have already been chosen by then. The fused VS/TCS boundary
+remains explicitly unlinked because PS5 AGC stores the LS-front and HS-back as
+independent executable records and therefore requires RADV's separate-stage
+memory ABI. Both halves disable RADV's same-invocation temporary-VGPR shortcut:
+the LS front stores every TCS input in LDS and the independently launched HS
+back reloads it from LDS. Compilation rejects a separate HS back if any
+per-vertex TCS input survives that lowering. TCS metadata also reports the
+pipeline-specific hull LDS
+requirement in bytes so OpenAGC can encode the allocation while binding the
+separate records.
+
+Compute results also report the resolved
 `local_size_x/y/z` after SPIR-V specialization so command emitters can program
-the gfx1013 thread dimensions without reparsing the module.
+the gfx1013 thread dimensions without reparsing the module. TCS/TES results
+report patch counts, input/output control-point counts, linked VS/TCS output
+counts, primitive mode, and tess-factor reads; consumers combine those values
+with OpenAGC's typed offchip-layout builder instead of using fixture-specific
+packed constants.
 
 The runtime entry point is thread-safe. Calls are serialized internally because
 the embedded Mesa compiler has process-global type state. Input buffers only
@@ -320,3 +351,7 @@ The compiler builds and runs successfully on macOS (arm64). Tested with:
 8. **gfx1013 resource model**: the standalone `ac_compiler_info` matches
    Mesa's GFX10 allocation model (20 waves/SIMD, fixed 108 SGPRs, 512
    physical Wave64 VGPRs, and 4-VGPR allocation granularity)
+9. **Merged-stage descriptor ABI**: shader records and metadata use the
+   declared RADV argument locations, and metadata distinguishes the indirect
+   descriptor-set pointer required by separately compiled LS+HS and ES+GS
+   programs from ordinary direct descriptor-set pointers

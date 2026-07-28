@@ -316,8 +316,10 @@ typedef struct {
 	const char* nggfrontfile;
 	const char* entrypoint;
 	const char* pre_entrypoint;
+	const char* interface_entrypoint;
 	mesa_shader_stage stage;
 	mesa_shader_stage pre_stage;
+	mesa_shader_stage interface_stage;
 	bool showhelp;
 	bool optimise;
 	bool verbose;
@@ -484,23 +486,21 @@ static inline void showhelp(void) {
 #endif
 
 static inline _Noreturn void fatal(const char* msg) {
+	fprintf(stderr, "[psbc] %s\n", msg);
 	if (current_error_trap) {
-		(void)msg;
 		longjmp(current_error_trap->jump, 1);
 	}
-	fprintf(stderr, "%s\n", msg);
 	exit(EXIT_FAILURE);
 }
 static inline _Noreturn void fatalf(const char* fmt, ...) {
-	if (current_error_trap) {
-		(void)fmt;
-		longjmp(current_error_trap->jump, 1);
-	}
 	va_list ap;
 	va_start(ap, fmt);
+	fputs("[psbc] ", stderr);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
 	putc('\n', stderr);
+	if (current_error_trap)
+		longjmp(current_error_trap->jump, 1);
 	exit(EXIT_FAILURE);
 }
 
@@ -979,7 +979,7 @@ static void buildshaderbinary(
 			{AGC_SPI_SHADER_PGM_RSRC1_HS, front_config->rsrc1},
 			{AGC_SPI_SHADER_PGM_RSRC2_HS, front_config->rsrc2},
 		};
-		AgcRegEntry back_regs[24];
+		AgcRegEntry back_regs[24 + MAX_SETS];
 		uint32_t num_back_regs = 0;
 		const uint32_t user_data_base_reg =
 			(ctx->rinfo->user_data_0 - SI_SH_REG_OFFSET) >> 2;
@@ -989,14 +989,14 @@ static void buildshaderbinary(
 		back_regs[num_back_regs++] = (AgcRegEntry){
 			AGC_REG_SPI_SHADER_USER_DATA_ADDR_HI_HS,
 			OPENAGC_RING_OFFSETS_HI_PLACEHOLDER};
-		const int layout_sgpr = ctx->rinfo->user_sgprs_locs
+		const int layout_sgpr = ctx->rargs->user_sgprs_locs
 			.shader_data[AC_UD_TCS_OFFCHIP_LAYOUT].sgpr_idx;
 		if (layout_sgpr >= 0) {
 			back_regs[num_back_regs++] = (AgcRegEntry){
 				user_data_base_reg + (uint32_t)layout_sgpr,
 				OPENAGC_TCS_OFFCHIP_LAYOUT_PLACEHOLDER};
 		}
-		const int next_stage_pc_sgpr = ctx->rinfo->user_sgprs_locs
+		const int next_stage_pc_sgpr = ctx->rargs->user_sgprs_locs
 			.shader_data[AC_UD_NEXT_STAGE_PC].sgpr_idx;
 		if (next_stage_pc_sgpr < 0)
 			fatal("RADV did not allocate the HS continuation-PC SGPR");
@@ -1005,7 +1005,7 @@ static void buildshaderbinary(
 			OPENAGC_NEXT_STAGE_PC_PLACEHOLDER};
 		const struct radv_shader_info* vertex_info =
 			ctx->front_rinfo ? ctx->front_rinfo : ctx->rinfo;
-		const int vb_desc_sgpr = ctx->rinfo->user_sgprs_locs
+		const int vb_desc_sgpr = ctx->rargs->user_sgprs_locs
 			.shader_data[AC_UD_VS_VERTEX_BUFFERS].sgpr_idx;
 		if (vertex_info->vs.vb_desc_usage_mask) {
 			if (vb_desc_sgpr < 0)
@@ -1013,6 +1013,23 @@ static void buildshaderbinary(
 			back_regs[num_back_regs++] = (AgcRegEntry){
 				user_data_base_reg + (uint32_t)vb_desc_sgpr,
 				OPENAGC_VERTEX_BUFFER_TABLE_PLACEHOLDER};
+		}
+		for (uint32_t set = 0; set < MAX_SETS; ++set) {
+			if (!(ctx->rargs->user_sgprs_locs.descriptor_sets_enabled &
+			      (1u << set)))
+				continue;
+			const int desc_sgpr = ctx->rargs->user_sgprs_locs
+				.descriptor_sets[set].sgpr_idx;
+			if (desc_sgpr < 0)
+				fatalf("RADV enabled HS descriptor set %u without a user SGPR",
+				       set);
+			const uint32_t desc_reg =
+				user_data_base_reg + (uint32_t)desc_sgpr;
+			back_regs[num_back_regs++] = (AgcRegEntry){
+				desc_reg, OPENAGC_DESCRIPTOR_SET_PLACEHOLDER(set)};
+			fprintf(stderr,
+			    "[psbc] HS descriptor set %u: user_sgpr=%d sh_reg=0x%x\n",
+			    set, desc_sgpr, desc_reg);
 		}
 		back_regs[num_back_regs++] =
 			(AgcRegEntry){AGC_SPI_SHADER_PGM_CHKSUM_HS, checksum};
@@ -1194,7 +1211,7 @@ static void buildshaderbinary(
 			{AGC_SPI_SHADER_PGM_RSRC2_GS, front_config->rsrc2},
 		};
 		const int ngg_lds_layout_sgpr =
-			ctx->rinfo->user_sgprs_locs.shader_data[AC_UD_NGG_LDS_LAYOUT].sgpr_idx;
+			ctx->rargs->user_sgprs_locs.shader_data[AC_UD_NGG_LDS_LAYOUT].sgpr_idx;
 		if (ngg_lds_layout_sgpr < 0) {
 			fatalf("RADV did not allocate the required NGG LDS layout user SGPR");
 		}
@@ -1207,7 +1224,7 @@ static void buildshaderbinary(
 		    "[psbc] NGG LDS layout: user_sgpr=%d sh_reg=0x%x gs_out_vertex_base=%u\n",
 		    ngg_lds_layout_sgpr, ngg_lds_layout_reg, ngg_lds_layout);
 
-		AgcRegEntry back_regs[24];
+		AgcRegEntry back_regs[24 + MAX_SETS];
 		uint32_t num_back_regs = 0;
 		if (tess_nir) {
 			/* GFX9+ merged shaders receive the preserved ring descriptor
@@ -1220,7 +1237,7 @@ static void buildshaderbinary(
 				AGC_REG_SPI_SHADER_USER_DATA_ADDR_HI_GS,
 				OPENAGC_RING_OFFSETS_HI_PLACEHOLDER};
 			const int layout_sgpr =
-				ctx->rinfo->user_sgprs_locs
+				ctx->rargs->user_sgprs_locs
 					.shader_data[AC_UD_TCS_OFFCHIP_LAYOUT].sgpr_idx;
 			if (layout_sgpr < 0) {
 				fatalf("RADV did not allocate the TES offchip-layout user SGPR");
@@ -1233,7 +1250,7 @@ static void buildshaderbinary(
 		back_regs[num_back_regs++] =
 			(AgcRegEntry){ngg_lds_layout_reg, ngg_lds_layout};
 		const int ngg_state_sgpr =
-			ctx->rinfo->user_sgprs_locs.shader_data[AC_UD_NGG_STATE].sgpr_idx;
+			ctx->rargs->user_sgprs_locs.shader_data[AC_UD_NGG_STATE].sgpr_idx;
 		if (ngg_state_sgpr >= 0) {
 			const uint32_t ngg_state_reg =
 				((ctx->rinfo->user_data_0 - SI_SH_REG_OFFSET) >> 2) +
@@ -1243,7 +1260,7 @@ static void buildshaderbinary(
 				(AgcRegEntry){ngg_state_reg, 0};
 		}
 		const int esgs_itemsize_sgpr =
-			ctx->rinfo->user_sgprs_locs
+			ctx->rargs->user_sgprs_locs
 				.shader_data[AC_UD_VGT_ESGS_RING_ITEMSIZE].sgpr_idx;
 		if (esgs_itemsize_sgpr >= 0) {
 			back_regs[num_back_regs++] = (AgcRegEntry){
@@ -1252,7 +1269,7 @@ static void buildshaderbinary(
 				ctx->rinfo->ngg_info.vgt_esgs_ring_itemsize};
 		}
 		const int next_stage_pc_sgpr =
-			ctx->rinfo->user_sgprs_locs
+			ctx->rargs->user_sgprs_locs
 				.shader_data[AC_UD_NEXT_STAGE_PC].sgpr_idx;
 		if (next_stage_pc_sgpr >= 0) {
 			back_regs[num_back_regs++] = (AgcRegEntry){
@@ -1287,7 +1304,7 @@ static void buildshaderbinary(
 		const uint32_t user_data_base_reg =
 			(ctx->rinfo->user_data_0 - SI_SH_REG_OFFSET) >> 2;
 		const int vb_desc_sgpr =
-			ctx->rinfo->user_sgprs_locs
+			ctx->rargs->user_sgprs_locs
 				.shader_data[AC_UD_VS_VERTEX_BUFFERS].sgpr_idx;
 		if (ctx->rinfo->vs.vb_desc_usage_mask) {
 			if (vb_desc_sgpr < 0)
@@ -1301,8 +1318,25 @@ static void buildshaderbinary(
 			    vb_desc_sgpr, vb_desc_reg,
 			    ctx->rinfo->vs.vb_desc_usage_mask);
 		}
+		for (uint32_t set = 0; set < MAX_SETS; ++set) {
+			if (!(ctx->rargs->user_sgprs_locs.descriptor_sets_enabled &
+			      (1u << set)))
+				continue;
+			const int desc_sgpr = ctx->rargs->user_sgprs_locs
+				.descriptor_sets[set].sgpr_idx;
+			if (desc_sgpr < 0)
+				fatalf("RADV enabled NGG descriptor set %u without a user SGPR",
+				       set);
+			const uint32_t desc_reg =
+				user_data_base_reg + (uint32_t)desc_sgpr;
+			back_regs[num_back_regs++] = (AgcRegEntry){
+				desc_reg, OPENAGC_DESCRIPTOR_SET_PLACEHOLDER(set)};
+			fprintf(stderr,
+			    "[psbc] NGG descriptor set %u: user_sgpr=%d sh_reg=0x%x\n",
+			    set, desc_sgpr, desc_reg);
+		}
 		const int base_vertex_sgpr =
-			ctx->rinfo->user_sgprs_locs
+			ctx->rargs->user_sgprs_locs
 				.shader_data[AC_UD_VS_BASE_VERTEX_START_INSTANCE].sgpr_idx;
 		if (base_vertex_sgpr >= 0) {
 			back_regs[num_back_regs++] = (AgcRegEntry){
@@ -1364,11 +1398,11 @@ static void buildshaderbinary(
 		const uint32_t user_data_base_reg =
 			(ctx->rinfo->user_data_0 - SI_SH_REG_OFFSET) >> 2;
 		for (uint32_t set = 0; set < MAX_SETS; set++) {
-			if (!(ctx->rinfo->user_sgprs_locs.descriptor_sets_enabled &
+			if (!(ctx->rargs->user_sgprs_locs.descriptor_sets_enabled &
 			      (1u << set)))
 				continue;
 			const int desc_sgpr =
-				ctx->rinfo->user_sgprs_locs.descriptor_sets[set].sgpr_idx;
+				ctx->rargs->user_sgprs_locs.descriptor_sets[set].sgpr_idx;
 			if (desc_sgpr < 0)
 				fatalf("RADV enabled descriptor set %u without a user SGPR", set);
 			const uint32_t desc_reg =
@@ -1410,9 +1444,11 @@ static void fill_output_metadata(
     const OpenAgcPsbcPipelineContext* pipeline,
     const PsbcLayoutStorage* layout_storage,
     const struct radv_shader_info* info,
+    const struct radv_shader_info* front_info,
     const struct radv_shader_args* args,
-    const nir_shader* nir,
-    OpenAgcPsbcOutput* output)
+    const nir_shader* nir, const nir_shader* front_nir,
+    OpenAgcPsbcOutput* output, uint32_t tess_control_points,
+    uint32_t tess_patches)
 {
 	OpenAgcPsbcMetadata* metadata = &output->metadata;
 	metadata->push_constant_size = info->push_constant_size;
@@ -1421,6 +1457,29 @@ static void fill_output_metadata(
 		metadata->local_size_x = nir->info.workgroup_size[0];
 		metadata->local_size_y = nir->info.workgroup_size[1];
 		metadata->local_size_z = nir->info.workgroup_size[2];
+	}
+	if (nir->info.stage == MESA_SHADER_TESS_CTRL) {
+		metadata->tessellation_patch_count = tess_patches;
+		metadata->tessellation_input_control_points = tess_control_points;
+		metadata->tessellation_output_control_points =
+			info->tcs.tcs_vertices_out;
+		metadata->tessellation_vertex_output_count = front_info
+			? front_info->vs.num_linked_outputs : 0u;
+		metadata->tessellation_control_output_count =
+			info->tcs.io_info.highest_remapped_vram_output;
+		metadata->tessellation_lds_size = info->tcs.lds_size;
+	} else if (nir->info.stage == MESA_SHADER_TESS_EVAL ||
+	           (nir->info.stage == MESA_SHADER_GEOMETRY && front_nir &&
+	            front_nir->info.stage == MESA_SHADER_TESS_EVAL)) {
+		const struct radv_shader_info* tes_info =
+			nir->info.stage == MESA_SHADER_TESS_EVAL ? info : front_info;
+		metadata->tessellation_patch_count = tess_patches;
+		metadata->tessellation_output_control_points =
+			tes_info->tes.tcs_vertices_out;
+		metadata->tessellation_primitive_mode =
+			(uint32_t)tes_info->tes._primitive_mode;
+		metadata->tessellation_reads_factors =
+			tes_info->tes.reads_tess_factors;
 	}
 	if (output->shader.data) {
 		const AgcShaderRecord* record = output->shader.data;
@@ -1459,22 +1518,28 @@ static void fill_output_metadata(
 	const uint32_t user_data_base =
 		(info->user_data_0 - SI_SH_REG_OFFSET) >> 2;
 	for (uint32_t set = 0; set < MAX_SETS; ++set) {
-		if (!(info->user_sgprs_locs.descriptor_sets_enabled & (1u << set)))
+		if (!(args->user_sgprs_locs.descriptor_sets_enabled & (1u << set)))
 			continue;
 		const struct radv_userdata_info location =
-			info->user_sgprs_locs.descriptor_sets[set];
+			args->user_sgprs_locs.descriptor_sets[set];
 		if (location.sgpr_idx >= 0)
 			add_user_sgpr(metadata, OPENAGC_PSBC_USER_SGPR_DESCRIPTOR_SET,
 			              set, user_data_base + (uint32_t)location.sgpr_idx,
 			              location.num_sgprs);
 	}
 	struct radv_userdata_info location =
-		info->user_sgprs_locs.shader_data[AC_UD_PUSH_CONSTANTS];
+		args->user_sgprs_locs.shader_data[AC_UD_PUSH_CONSTANTS];
 	if (location.sgpr_idx >= 0)
 		add_user_sgpr(metadata, OPENAGC_PSBC_USER_SGPR_PUSH_CONSTANT_POINTER,
 		              0, user_data_base + (uint32_t)location.sgpr_idx,
 		              location.num_sgprs);
-	location = info->user_sgprs_locs.shader_data[AC_UD_INLINE_PUSH_CONSTANTS];
+	location = args->user_sgprs_locs.shader_data[AC_UD_INDIRECT_DESCRIPTORS];
+	if (location.sgpr_idx >= 0)
+		add_user_sgpr(metadata,
+		              OPENAGC_PSBC_USER_SGPR_INDIRECT_DESCRIPTOR_SETS, 0,
+		              user_data_base + (uint32_t)location.sgpr_idx,
+		              location.num_sgprs);
+	location = args->user_sgprs_locs.shader_data[AC_UD_INLINE_PUSH_CONSTANTS];
 	if (location.sgpr_idx >= 0) {
 		uint32_t dense_index = 0;
 		for (uint32_t dword = 0; dword < 64; ++dword) {
@@ -1485,12 +1550,12 @@ static void fill_output_metadata(
 			              dense_index++, 1);
 		}
 	}
-	location = info->user_sgprs_locs.shader_data[AC_UD_VS_VERTEX_BUFFERS];
+	location = args->user_sgprs_locs.shader_data[AC_UD_VS_VERTEX_BUFFERS];
 	if (location.sgpr_idx >= 0)
 		add_user_sgpr(metadata, OPENAGC_PSBC_USER_SGPR_VERTEX_BUFFER_TABLE,
 		              0, user_data_base + (uint32_t)location.sgpr_idx,
 		              location.num_sgprs);
-	location = info->user_sgprs_locs.shader_data[
+	location = args->user_sgprs_locs.shader_data[
 		AC_UD_VS_BASE_VERTEX_START_INSTANCE];
 	if (location.sgpr_idx >= 0) {
 		uint32_t register_offset = user_data_base + (uint32_t)location.sgpr_idx;
@@ -1503,9 +1568,43 @@ static void fill_output_metadata(
 	}
 }
 
+static void mark_linked_tessellation_io(
+    struct radv_shader_stage* tcs, struct radv_shader_stage* tes)
+{
+	const uint64_t per_vertex_mask =
+		tes->nir->info.inputs_read &
+		~(VARYING_BIT_TESS_LEVEL_OUTER | VARYING_BIT_TESS_LEVEL_INNER);
+	const uint64_t tess_level_mask =
+		tes->nir->info.inputs_read &
+		(VARYING_BIT_TESS_LEVEL_OUTER | VARYING_BIT_TESS_LEVEL_INNER);
+	tcs->info.outputs_linked = true;
+	tes->info.tes.num_linked_inputs = util_bitcount64(per_vertex_mask);
+	tes->info.tes.num_linked_patch_inputs =
+		util_bitcount64(tess_level_mask) +
+		util_bitcount64(tes->nir->info.patch_inputs_read);
+	tes->info.inputs_linked = true;
+}
+
+static bool shader_has_intrinsic(
+    const nir_shader* shader, nir_intrinsic_op intrinsic)
+{
+	nir_foreach_function_impl(impl, shader) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(instr, block) {
+				if (instr->type == nir_instr_type_intrinsic &&
+				    nir_instr_as_intrinsic(instr)->intrinsic == intrinsic)
+					return true;
+			}
+		}
+	}
+	return false;
+}
+
 static OpenAgcPsbcResult compile_shader_internal(
     const CmdOptions opts, const void* input, size_t inputlen,
-    const void* pre_input, size_t pre_inputlen, OpenAgcPsbcOutput* output)
+    const void* pre_input, size_t pre_inputlen,
+    const void* interface_input, size_t interface_inputlen,
+    OpenAgcPsbcOutput* output)
 {
 	if (!input || inputlen < 5 * sizeof(uint32_t) || (inputlen & 3u) ||
 	    ((const uint32_t*)input)[0] != 0x07230203u || !output)
@@ -1648,6 +1747,41 @@ static OpenAgcPsbcResult compile_shader_internal(
 	pre_stage.spec_info = pre_specialization_info.mapEntryCount ?
 		&pre_specialization_info : NULL;
 	pre_stage.key.optimisations_disabled = !opts.optimise;
+	VkSpecializationMapEntry interface_specialization_entries[
+		OPENAGC_PSBC_MAX_SPECIALIZATION_CONSTANTS];
+	VkSpecializationInfo interface_specialization_info = {0};
+	if (opts.api_info &&
+	    opts.api_info->interface_specialization_constant_count) {
+		const uint32_t count =
+			opts.api_info->interface_specialization_constant_count;
+		for (uint32_t i = 0; i < count; ++i) {
+			const OpenAgcPsbcSpecializationConstant* source =
+				&opts.api_info->interface_specialization_constants[i];
+			interface_specialization_entries[i].constantID =
+				source->constant_id;
+			interface_specialization_entries[i].offset = source->offset;
+			interface_specialization_entries[i].size = source->size;
+		}
+		interface_specialization_info.mapEntryCount = count;
+		interface_specialization_info.pMapEntries =
+			interface_specialization_entries;
+		interface_specialization_info.dataSize =
+			opts.api_info->interface_specialization_data_size;
+		interface_specialization_info.pData =
+			opts.api_info->interface_specialization_data;
+	}
+	struct radv_shader_stage interface_stage = {0};
+	interface_stage.stage = opts.interface_stage;
+	interface_stage.next_stage = opts.interface_stage == MESA_SHADER_TESS_CTRL ?
+		MESA_SHADER_TESS_EVAL :
+		(opts.stage == MESA_SHADER_GEOMETRY ? MESA_SHADER_GEOMETRY :
+		 MESA_SHADER_FRAGMENT);
+	interface_stage.spirv.data = (const char*)interface_input;
+	interface_stage.spirv.size = interface_inputlen;
+	interface_stage.entrypoint = opts.interface_entrypoint;
+	interface_stage.spec_info = interface_specialization_info.mapEntryCount ?
+		&interface_specialization_info : NULL;
+	interface_stage.key.optimisations_disabled = !opts.optimise;
 
 	/* SPIR-V to NIR */
 	const struct radv_spirv_to_nir_options spirv_options = {
@@ -1679,6 +1813,15 @@ static OpenAgcPsbcResult compile_shader_internal(
 			compiler_fatal(OPENAGC_PSBC_ERROR_NIR,
 			               "pre-stage SPIRV to NIR compilation failed");
 	}
+	nir_shader* interface_nir = NULL;
+	if (interface_input) {
+		fprintf(stderr, "[psbc] interface-stage SPIRV to NIR begin\n");
+		interface_nir = radv_shader_spirv_to_nir(
+		    &compiler_info, &interface_stage, &spirv_options, false);
+		if (!interface_nir)
+			compiler_fatal(OPENAGC_PSBC_ERROR_NIR,
+			               "interface-stage SPIRV to NIR compilation failed");
+	}
 
 	fprintf(stderr, "[psbc] optimize NIR\n");
 	if (opts.verbose) {
@@ -1692,6 +1835,8 @@ static OpenAgcPsbcResult compile_shader_internal(
 	radv_optimize_nir(nir, !opts.optimise);
 	if (pre_nir)
 		radv_optimize_nir(pre_nir, !opts.optimise);
+	if (interface_nir)
+		radv_optimize_nir(interface_nir, !opts.optimise);
 
 	fprintf(stderr, "[psbc] gather info + lower io\n");
 	/* Gather info again — outputs_read can be out-of-date */
@@ -1716,6 +1861,19 @@ static OpenAgcPsbcResult compile_shader_internal(
 		}
 		(void)nir_lower_vars_to_ssa(pre_nir);
 		(void)nir_opt_dce(pre_nir);
+	}
+	if (interface_nir) {
+		nir_shader_gather_info(
+			interface_nir, nir_shader_get_entrypoint(interface_nir));
+		radv_nir_lower_io(interface_nir);
+		if (opts.optimise) {
+			NIR_PASS(_, interface_nir, nir_lower_io_to_scalar,
+			         nir_var_shader_in | nir_var_shader_out, NULL, NULL);
+			NIR_PASS(_, interface_nir, nir_opt_copy_prop);
+			NIR_PASS(_, interface_nir, nir_opt_constant_folding);
+		}
+		(void)nir_lower_vars_to_ssa(interface_nir);
+		(void)nir_opt_dce(interface_nir);
 	}
 
 	if (opts.verbose) {
@@ -1758,17 +1916,46 @@ static OpenAgcPsbcResult compile_shader_internal(
 		pre_stage.info.outputs_linked = false;
 		stage.info.inputs_linked = false;
 	}
+	if (interface_nir) {
+		nir_shader_gather_info(interface_nir,
+		                       nir_shader_get_entrypoint(interface_nir));
+		radv_nir_shader_info_init(interface_stage.stage,
+		                          interface_stage.next_stage,
+		                          &interface_stage.info);
+		interface_stage.info.is_ngg =
+			interface_stage.stage == MESA_SHADER_TESS_EVAL && opts.ngg;
+	}
+	stage.nir = nir;
+	pre_stage.nir = pre_nir;
+	interface_stage.nir = interface_nir;
+	if (interface_nir) {
+		struct radv_shader_stage* tcs = opts.stage == MESA_SHADER_TESS_CTRL ?
+			&stage : &interface_stage;
+		struct radv_shader_stage* tes;
+		if (opts.stage == MESA_SHADER_TESS_EVAL)
+			tes = &stage;
+		else if (opts.pre_stage == MESA_SHADER_TESS_EVAL)
+			tes = &pre_stage;
+		else
+			tes = &interface_stage;
+		mark_linked_tessellation_io(tcs, tes);
+	}
 
 	fprintf(stderr, "[psbc] build shader layout\n");
 	/* Build descriptor layout from NIR reflection into stage.layout */
 	PsbcLayoutStorage layout_storage;
 	PsbcLayoutStorage pre_layout_storage;
+	PsbcLayoutStorage interface_layout_storage;
 	const OpenAgcPsbcPipelineContext* pipeline =
 		opts.api_info ? opts.api_info->pipeline : NULL;
 	if (!build_shader_layout_from_nir(
 	        nir, &stage.layout, pipeline, &layout_storage) ||
 	    (pre_nir && !build_shader_layout_from_nir(
-	        pre_nir, &pre_stage.layout, pipeline, &pre_layout_storage))) {
+	        pre_nir, &pre_stage.layout, pipeline, &pre_layout_storage)) ||
+	    (interface_nir && !build_shader_layout_from_nir(
+	        interface_nir, &interface_stage.layout, pipeline,
+	        &interface_layout_storage))) {
+		ralloc_free(interface_nir);
 		ralloc_free(pre_nir);
 		ralloc_free(nir);
 		glsl_type_singleton_decref();
@@ -1808,24 +1995,58 @@ static OpenAgcPsbcResult compile_shader_internal(
 	    pipeline_type, false, &stage.info
 	);
 	if (pipeline && stage.info.push_constant_size > pipeline->push_constant_size) {
+		ralloc_free(interface_nir);
 		ralloc_free(pre_nir);
 		ralloc_free(nir);
 		glsl_type_singleton_decref();
 		return OPENAGC_PSBC_ERROR_LAYOUT_MISMATCH;
 	}
-	if (pre_nir) {
+	if (interface_nir) {
 		radv_nir_shader_info_pass(
-		    &compiler_info, pre_nir, &pre_stage.layout, &pre_stage.key,
-		    &gfx_state, RADV_PIPELINE_GRAPHICS, false, &pre_stage.info);
+		    &compiler_info, interface_nir, &interface_stage.layout,
+		    &interface_stage.key, &gfx_state, RADV_PIPELINE_GRAPHICS,
+		    false, &interface_stage.info);
+		if (pipeline && interface_stage.info.push_constant_size >
+		                pipeline->push_constant_size) {
+			ralloc_free(interface_nir);
+			ralloc_free(pre_nir);
+			ralloc_free(nir);
+			glsl_type_singleton_decref();
+			return OPENAGC_PSBC_ERROR_LAYOUT_MISMATCH;
+		}
+	}
+	if (pre_nir || interface_nir) {
+		if (pre_nir) {
+			radv_nir_shader_info_pass(
+			    &compiler_info, pre_nir, &pre_stage.layout, &pre_stage.key,
+			    &gfx_state, RADV_PIPELINE_GRAPHICS, false, &pre_stage.info);
+			if (pipeline && pre_stage.info.push_constant_size >
+			                pipeline->push_constant_size) {
+				ralloc_free(interface_nir);
+				ralloc_free(pre_nir);
+				ralloc_free(nir);
+				glsl_type_singleton_decref();
+				return OPENAGC_PSBC_ERROR_LAYOUT_MISMATCH;
+			}
+		}
 		stage.nir = nir;
-		pre_stage.nir = pre_nir;
 		struct radv_shader_stage linked[MESA_VULKAN_SHADER_STAGES] = {0};
-		linked[pre_stage.stage] = pre_stage;
+		if (pre_nir) {
+			pre_stage.nir = pre_nir;
+			linked[pre_stage.stage] = pre_stage;
+		}
+		if (interface_nir) {
+			interface_stage.nir = interface_nir;
+			linked[interface_stage.stage] = interface_stage;
+		}
 		linked[opts.stage] = stage;
 		radv_nir_shader_info_link(&compiler_info, &gfx_state, linked);
-		pre_stage = linked[pre_stage.stage];
+		if (pre_nir)
+			pre_stage = linked[pre_stage.stage];
+		if (interface_nir)
+			interface_stage = linked[interface_stage.stage];
 		stage = linked[opts.stage];
-		if (opts.stage == MESA_SHADER_TESS_CTRL) {
+		if (pre_nir && opts.stage == MESA_SHADER_TESS_CTRL) {
 			pre_stage.info.vs.as_ls = true;
 			/* RADV normally compiles an LS+HS pair monolithically and can pass
 			 * same-invocation varyings between the halves in temporary VGPRs.
@@ -1838,16 +2059,28 @@ static OpenAgcPsbcResult compile_shader_internal(
 			pre_stage.info.vs.tcs_inputs_via_temp = 0;
 			pre_stage.info.vs.tcs_inputs_via_lds =
 				stage.nir->info.inputs_read;
+			/* radv_nir_shader_info_merge() copied the VS tessellation
+			 * routing into the TCS info before the two AGC halves were
+			 * separated.  Override the back half too: leaving tcs_in_out_eq
+			 * set lets same-invocation TCS loads survive as temporary VGPR
+			 * inputs, but independently launched HsFront/HsBack programs do
+			 * not share those VGPRs. */
+			stage.info.vs.tcs_in_out_eq = false;
+			stage.info.vs.tcs_inputs_via_temp = 0;
+			stage.info.vs.tcs_inputs_via_lds =
+				stage.nir->info.inputs_read;
 		}
-		if (opts.stage == MESA_SHADER_GEOMETRY &&
+		if (pre_nir && opts.stage == MESA_SHADER_GEOMETRY &&
 		    (!pre_stage.info.is_ngg || !stage.info.is_ngg))
 			fatal("merged NGG pipeline lost ES/GS NGG shader-info state");
-		if (!pre_stage.info.merged_shader_compiled_separately ||
-		    !stage.info.merged_shader_compiled_separately)
-			fatal("PS5 merged halves did not select the separate-stage ABI");
-		fprintf(stderr, opts.stage == MESA_SHADER_TESS_CTRL
-		    ? "[psbc] separate HS halves: LS-front + HS-back\n"
-		    : "[psbc] separate NGG halves: ES-front + GS-back\n");
+		if (pre_nir) {
+			if (!pre_stage.info.merged_shader_compiled_separately ||
+			    !stage.info.merged_shader_compiled_separately)
+				fatal("PS5 merged halves did not select the separate-stage ABI");
+			fprintf(stderr, opts.stage == MESA_SHADER_TESS_CTRL
+			    ? "[psbc] separate HS halves: LS-front + HS-back\n"
+			    : "[psbc] separate NGG halves: ES-front + GS-back\n");
+		}
 	}
 	/* RADV normally assigns parameter-export slots while linking the
 	 * pre-raster stages with the fragment shader. psbc compiles each stage
@@ -1903,6 +2136,9 @@ static OpenAgcPsbcResult compile_shader_internal(
 	if (pre_nir)
 		radv_postprocess_nir(&compiler_info, &gfx_state, &pre_stage);
 	radv_postprocess_nir(&compiler_info, &gfx_state, &stage);
+	if (pre_nir && opts.stage == MESA_SHADER_TESS_CTRL &&
+	    shader_has_intrinsic(nir, nir_intrinsic_load_per_vertex_input))
+		fatal("separate HS back retained a temporary per-vertex input");
 	fprintf(stderr, "[psbc] postprocess NIR done\n");
 	if (opts.ngg) {
 		gfx10_get_ngg_info(
@@ -1986,9 +2222,13 @@ static OpenAgcPsbcResult compile_shader_internal(
 	};
 	buildshaderbinary(&buildctx, code, code_dw, front_code, front_code_dw);
 	fill_output_metadata(pipeline, &layout_storage, &binary->info,
-	                     &stage.args, nir, output);
+	                     front_binary ? &front_binary->info : NULL,
+	                     &stage.args, nir, pre_nir, output,
+	                     opts.tess_control_points,
+	                     opts.tess_patches);
 	free(front_binary);
 	free(binary);
+	ralloc_free(interface_nir);
 	ralloc_free(pre_nir);
 	ralloc_free(nir);
 	glsl_type_singleton_decref();
@@ -2061,6 +2301,9 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 		return OPENAGC_PSBC_ERROR_INVALID_ARGUMENT;
 	if ((compile_info->pre_spirv == NULL) != (compile_info->pre_spirv_size == 0))
 		return OPENAGC_PSBC_ERROR_INVALID_ARGUMENT;
+	if ((compile_info->interface_spirv == NULL) !=
+	    (compile_info->interface_spirv_size == 0))
+		return OPENAGC_PSBC_ERROR_INVALID_ARGUMENT;
 
 	const OpenAgcPsbcPipelineContext* pipeline = compile_info->pipeline;
 	if (pipeline->vertex_attribute_count > OPENAGC_PSBC_MAX_VERTEX_ATTRIBUTES ||
@@ -2078,16 +2321,28 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 	        compile_info->pre_specialization_constants,
 	        compile_info->pre_specialization_constant_count,
 	        compile_info->pre_specialization_data,
-	        compile_info->pre_specialization_data_size))
+	        compile_info->pre_specialization_data_size) ||
+	    !valid_specialization_constants(
+	        compile_info->interface_specialization_constants,
+	        compile_info->interface_specialization_constant_count,
+	        compile_info->interface_specialization_data,
+	        compile_info->interface_specialization_data_size))
 		return OPENAGC_PSBC_ERROR_INVALID_ARGUMENT;
 	if (compile_info->pre_specialization_constant_count && !compile_info->pre_spirv)
+		return OPENAGC_PSBC_ERROR_INVALID_ARGUMENT;
+	if (compile_info->interface_specialization_constant_count &&
+	    !compile_info->interface_spirv)
 		return OPENAGC_PSBC_ERROR_INVALID_ARGUMENT;
 
 	CmdOptions opts = {
 		.entrypoint = compile_info->entry_point,
 		.pre_entrypoint = compile_info->pre_entry_point ?
 			compile_info->pre_entry_point : compile_info->entry_point,
+		.interface_entrypoint = compile_info->interface_entry_point ?
+			compile_info->interface_entry_point : compile_info->entry_point,
 		.stage = api_stage_to_mesa(compile_info->stage),
+		.pre_stage = MESA_SHADER_NONE,
+		.interface_stage = MESA_SHADER_NONE,
 		.optimise = compile_info->optimize,
 		.verbose = compile_info->verbose,
 		.ngg = pipeline->enable_ngg,
@@ -2103,6 +2358,14 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 		if (opts.pre_stage == MESA_SHADER_NONE)
 			return OPENAGC_PSBC_ERROR_UNSUPPORTED_STAGE;
 	}
+	if (compile_info->interface_spirv) {
+		opts.interface_stage =
+			api_stage_to_mesa(compile_info->interface_stage);
+		if (opts.interface_stage == MESA_SHADER_NONE ||
+		    opts.interface_stage == opts.stage ||
+		    opts.interface_stage == opts.pre_stage)
+			return OPENAGC_PSBC_ERROR_UNSUPPORTED_STAGE;
+	}
 	if (opts.stage == MESA_SHADER_NONE)
 		return OPENAGC_PSBC_ERROR_UNSUPPORTED_STAGE;
 	if (opts.stage == MESA_SHADER_GEOMETRY &&
@@ -2114,6 +2377,15 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 	    (!compile_info->pre_spirv || opts.pre_stage != MESA_SHADER_VERTEX || opts.ngg))
 		return OPENAGC_PSBC_ERROR_UNSUPPORTED_PIPELINE;
 	if (opts.stage == MESA_SHADER_TESS_EVAL && !opts.ngg)
+		return OPENAGC_PSBC_ERROR_UNSUPPORTED_PIPELINE;
+	if (opts.interface_stage != MESA_SHADER_NONE &&
+	    !((opts.stage == MESA_SHADER_TESS_CTRL &&
+	       opts.interface_stage == MESA_SHADER_TESS_EVAL) ||
+	      (opts.stage == MESA_SHADER_TESS_EVAL &&
+	       opts.interface_stage == MESA_SHADER_TESS_CTRL) ||
+	      (opts.stage == MESA_SHADER_GEOMETRY &&
+	       opts.pre_stage == MESA_SHADER_TESS_EVAL &&
+	       opts.interface_stage == MESA_SHADER_TESS_CTRL)))
 		return OPENAGC_PSBC_ERROR_UNSUPPORTED_PIPELINE;
 	if (opts.ngg && opts.stage != MESA_SHADER_VERTEX &&
 	    opts.stage != MESA_SHADER_TESS_EVAL && opts.stage != MESA_SHADER_GEOMETRY)
@@ -2141,7 +2413,10 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 		result = compile_shader_internal(opts, compile_info->spirv,
 		                                 compile_info->spirv_size,
 		                                 compile_info->pre_spirv,
-		                                 compile_info->pre_spirv_size, output);
+		                                 compile_info->pre_spirv_size,
+		                                 compile_info->interface_spirv,
+		                                 compile_info->interface_spirv_size,
+		                                 output);
 	} else {
 		if (trap.glsl_initialized)
 			glsl_type_singleton_decref();
@@ -2230,7 +2505,8 @@ int main(int argc, char** argv)
 		read_binary_file(opts.prevertexfile, &pre_input_size) : NULL;
 	OpenAgcPsbcOutput output = {0};
 	OpenAgcPsbcResult result = compile_shader_internal(
-		opts, input, input_size, pre_input, pre_input_size, &output);
+		opts, input, input_size, pre_input, pre_input_size,
+		NULL, 0, &output);
 	free(pre_input);
 	free(input);
 	if (result != OPENAGC_PSBC_SUCCESS)

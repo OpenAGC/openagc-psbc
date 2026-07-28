@@ -240,26 +240,226 @@ static void test_pre_stage_specialization(const uint32_t *vertex,
     openagcPsbcFreeOutput(&outputs[1]);
 }
 
+static void test_tessellation_metadata(const uint32_t *vertex,
+                                       size_t vertex_size,
+                                       const uint32_t *tess_control,
+                                       size_t tess_control_size,
+                                       const uint32_t *tess_evaluation,
+                                       size_t tess_evaluation_size,
+                                       const uint32_t *geometry,
+                                       size_t geometry_size)
+{
+    const OpenAgcPsbcDescriptorBinding hull_probe_binding = {
+        .set = 0,
+        .binding = 0,
+        .type = OPENAGC_PSBC_DESCRIPTOR_STORAGE_BUFFER,
+        .array_size = 1,
+    };
+    const OpenAgcPsbcPipelineContext control_pipeline = {
+        .descriptor_bindings = &hull_probe_binding,
+        .descriptor_binding_count = 1,
+        .color_attachment_count = 1,
+        .tessellation_control_points = 3,
+        .tessellation_patches = 8,
+        .enable_ngg = false,
+        .wave32 = true,
+    };
+    const OpenAgcPsbcPipelineContext evaluation_pipeline = {
+        .color_attachment_count = 1,
+        .tessellation_control_points = 3,
+        .tessellation_patches = 8,
+        .enable_ngg = true,
+        .wave32 = true,
+    };
+    const OpenAgcPsbcCompileInfo control_info = {
+        .api_version = OPENAGC_PSBC_API_VERSION,
+        .stage = OPENAGC_PSBC_STAGE_TESS_CONTROL,
+        .spirv = tess_control,
+        .spirv_size = tess_control_size,
+        .entry_point = "main",
+        .pre_stage = OPENAGC_PSBC_STAGE_VERTEX,
+        .pre_spirv = vertex,
+        .pre_spirv_size = vertex_size,
+        .pre_entry_point = "main",
+        .interface_stage = OPENAGC_PSBC_STAGE_TESS_EVALUATION,
+        .interface_spirv = tess_evaluation,
+        .interface_spirv_size = tess_evaluation_size,
+        .interface_entry_point = "main",
+        .pipeline = &control_pipeline,
+        .optimize = true,
+    };
+    const OpenAgcPsbcCompileInfo evaluation_info = {
+        .api_version = OPENAGC_PSBC_API_VERSION,
+        .stage = OPENAGC_PSBC_STAGE_TESS_EVALUATION,
+        .spirv = tess_evaluation,
+        .spirv_size = tess_evaluation_size,
+        .entry_point = "main",
+        .interface_stage = OPENAGC_PSBC_STAGE_TESS_CONTROL,
+        .interface_spirv = tess_control,
+        .interface_spirv_size = tess_control_size,
+        .interface_entry_point = "main",
+        .pipeline = &evaluation_pipeline,
+        .optimize = true,
+    };
+    const OpenAgcPsbcCompileInfo geometry_info = {
+        .api_version = OPENAGC_PSBC_API_VERSION,
+        .stage = OPENAGC_PSBC_STAGE_GEOMETRY,
+        .spirv = geometry,
+        .spirv_size = geometry_size,
+        .entry_point = "main",
+        .pre_stage = OPENAGC_PSBC_STAGE_TESS_EVALUATION,
+        .pre_spirv = tess_evaluation,
+        .pre_spirv_size = tess_evaluation_size,
+        .pre_entry_point = "main",
+        .interface_stage = OPENAGC_PSBC_STAGE_TESS_CONTROL,
+        .interface_spirv = tess_control,
+        .interface_spirv_size = tess_control_size,
+        .interface_entry_point = "main",
+        .pipeline = &evaluation_pipeline,
+        .optimize = true,
+    };
+    OpenAgcPsbcOutput control = {0};
+    OpenAgcPsbcOutput evaluation = {0};
+    OpenAgcPsbcOutput geometry_output = {0};
+
+    OpenAgcPsbcResult control_result =
+        openagcPsbcCompile(&control_info, &control);
+    if (control_result != OPENAGC_PSBC_SUCCESS)
+        fprintf(stderr, "TCS compile failed: %s\n",
+                openagcPsbcResultString(control_result));
+    assert(control_result == OPENAGC_PSBC_SUCCESS);
+    assert(openagcPsbcCompile(&evaluation_info, &evaluation) ==
+           OPENAGC_PSBC_SUCCESS);
+    assert(openagcPsbcCompile(&geometry_info, &geometry_output) ==
+           OPENAGC_PSBC_SUCCESS);
+    OpenAgcPsbcCompileInfo invalid_interface = control_info;
+    OpenAgcPsbcOutput invalid_output = {0};
+    invalid_interface.interface_stage = OPENAGC_PSBC_STAGE_FRAGMENT;
+    assert(openagcPsbcCompile(&invalid_interface, &invalid_output) ==
+           OPENAGC_PSBC_ERROR_UNSUPPORTED_PIPELINE);
+    validate_record(&control);
+    validate_record(&evaluation);
+    validate_record(&geometry_output);
+    assert(control.front_shader.data && control.front_shader.size);
+    assert(geometry_output.front_shader.data &&
+           geometry_output.front_shader.size);
+    assert(control.metadata.tessellation_patch_count == 8);
+    assert(control.metadata.tessellation_input_control_points == 3);
+    assert(control.metadata.tessellation_output_control_points == 3);
+    assert(control.metadata.tessellation_vertex_output_count == 2);
+    assert(control.metadata.tessellation_control_output_count == 1);
+    assert(control.metadata.tessellation_lds_size > 0);
+    assert(control.metadata.tessellation_lds_size <= 65536);
+    assert(control.metadata.descriptor_mapping_count == 1);
+    assert(control.metadata.descriptor_mappings[0].set == 0);
+    assert(control.metadata.descriptor_mappings[0].binding == 0);
+    uint32_t descriptor_register = UINT32_MAX;
+    for (uint32_t i = 0; i < control.metadata.user_sgpr_count; ++i) {
+        const OpenAgcPsbcUserSgpr *sgpr =
+            &control.metadata.user_sgprs[i];
+        if (sgpr->kind ==
+                OPENAGC_PSBC_USER_SGPR_INDIRECT_DESCRIPTOR_SETS &&
+            sgpr->index == 0 && sgpr->dword_count == 1)
+            descriptor_register = sgpr->register_offset;
+    }
+    assert(descriptor_register != UINT32_MAX);
+    assert(evaluation.metadata.tessellation_patch_count == 8);
+    assert(evaluation.metadata.tessellation_output_control_points == 3);
+    assert(evaluation.metadata.tessellation_primitive_mode == 1);
+    assert(evaluation.metadata.tessellation_reads_factors == 0);
+    assert(geometry_output.metadata.tessellation_patch_count == 8);
+    assert(geometry_output.metadata.tessellation_output_control_points == 3);
+    assert(geometry_output.metadata.tessellation_primitive_mode == 1);
+    assert(geometry_output.metadata.tessellation_reads_factors == 0);
+    openagcPsbcFreeOutput(&geometry_output);
+    openagcPsbcFreeOutput(&evaluation);
+    openagcPsbcFreeOutput(&control);
+}
+
+static void test_tessellation_linked_locations(
+    const uint32_t *vertex, size_t vertex_size,
+    const uint32_t *tess_control, size_t tess_control_size,
+    const uint32_t *tess_evaluation, size_t tess_evaluation_size)
+{
+    const OpenAgcPsbcVertexAttribute attributes[] = {
+        {0, 0, 0, 20, OPENAGC_PSBC_VERTEX_FORMAT_R32G32_SFLOAT},
+        {1, 0, 8, 20, OPENAGC_PSBC_VERTEX_FORMAT_R32G32B32_SFLOAT},
+    };
+    const OpenAgcPsbcPipelineContext pipeline = {
+        .vertex_attributes = attributes,
+        .vertex_attribute_count = 2,
+        .color_attachment_count = 1,
+        .tessellation_control_points = 3,
+        .tessellation_patches = 8,
+        .wave32 = true,
+    };
+    const OpenAgcPsbcCompileInfo info = {
+        .api_version = OPENAGC_PSBC_API_VERSION,
+        .stage = OPENAGC_PSBC_STAGE_TESS_CONTROL,
+        .spirv = tess_control,
+        .spirv_size = tess_control_size,
+        .entry_point = "main",
+        .pre_stage = OPENAGC_PSBC_STAGE_VERTEX,
+        .pre_spirv = vertex,
+        .pre_spirv_size = vertex_size,
+        .pre_entry_point = "main",
+        .interface_stage = OPENAGC_PSBC_STAGE_TESS_EVALUATION,
+        .interface_spirv = tess_evaluation,
+        .interface_spirv_size = tess_evaluation_size,
+        .interface_entry_point = "main",
+        .pipeline = &pipeline,
+        .optimize = true,
+    };
+    OpenAgcPsbcOutput output = {0};
+    assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
+    validate_record(&output);
+    assert(output.metadata.tessellation_vertex_output_count == 5);
+    assert(output.metadata.tessellation_control_output_count == 2);
+    assert(output.metadata.tessellation_lds_size > 0);
+    assert(output.metadata.tessellation_lds_size <= 65536);
+    openagcPsbcFreeOutput(&output);
+}
+
 int main(int argc, char **argv)
 {
-    assert(argc == 6);
+    assert(argc == 11);
     OpenAgcPsbcOutput output;
     memset(&output, 0xa5, sizeof(output));
     assert(openagcPsbcCompile(NULL, &output) ==
            OPENAGC_PSBC_ERROR_INVALID_ARGUMENT);
     assert(output.shader.data == NULL && output.front_shader.data == NULL);
-    size_t vertex_size, fragment_size, compute_size, pre_vertex_size, geometry_size;
+    size_t vertex_size, fragment_size, compute_size, pre_vertex_size;
+    size_t geometry_size, tess_vertex_size, tess_control_size;
+    size_t tess_evaluation_size, linked_control_size, linked_evaluation_size;
     uint32_t *vertex = read_spirv(argv[1], &vertex_size);
     uint32_t *fragment = read_spirv(argv[2], &fragment_size);
     uint32_t *compute = read_spirv(argv[3], &compute_size);
     uint32_t *pre_vertex = read_spirv(argv[4], &pre_vertex_size);
     uint32_t *geometry = read_spirv(argv[5], &geometry_size);
+    uint32_t *tess_vertex = read_spirv(argv[6], &tess_vertex_size);
+    uint32_t *tess_control = read_spirv(argv[7], &tess_control_size);
+    uint32_t *tess_evaluation = read_spirv(argv[8], &tess_evaluation_size);
+    uint32_t *linked_control = read_spirv(argv[9], &linked_control_size);
+    uint32_t *linked_evaluation =
+        read_spirv(argv[10], &linked_evaluation_size);
     test_vertex(vertex, vertex_size);
     test_specialization(fragment, fragment_size);
     test_resources(compute, compute_size);
     test_concurrent_compile(compute, compute_size);
     test_pre_stage_specialization(pre_vertex, pre_vertex_size,
                                   geometry, geometry_size);
+    test_tessellation_metadata(tess_vertex, tess_vertex_size,
+                               tess_control, tess_control_size,
+                               tess_evaluation, tess_evaluation_size,
+                               geometry, geometry_size);
+    test_tessellation_linked_locations(
+        vertex, vertex_size, linked_control, linked_control_size,
+        linked_evaluation, linked_evaluation_size);
+    free(linked_evaluation);
+    free(linked_control);
+    free(tess_evaluation);
+    free(tess_control);
+    free(tess_vertex);
     free(geometry);
     free(pre_vertex);
     free(compute);
