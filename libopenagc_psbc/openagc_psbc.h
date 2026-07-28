@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define OPENAGC_PSBC_API_VERSION 9u
+#define OPENAGC_PSBC_API_VERSION 10u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_SETS 8u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS 128u
 #define OPENAGC_PSBC_MAX_VERTEX_ATTRIBUTES 32u
@@ -99,6 +99,7 @@ typedef struct OpenAgcPsbcPipelineContext {
     uint32_t color_attachment_count;
     uint32_t tessellation_control_points;
     uint32_t tessellation_patches;
+    bool dual_source_blend;
     bool enable_ngg;
     bool wave32;
 } OpenAgcPsbcPipelineContext;

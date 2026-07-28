@@ -678,6 +678,8 @@ static uint32_t compute_db_shader_control(const struct radv_shader_info *info) {
 	       S_02880C_PRE_SHADER_DEPTH_COVERAGE_ENABLE(info->ps.post_depth_coverage) |
 	       S_02880C_EXEC_ON_HIER_FAIL(info->ps.writes_memory) |
 	       S_02880C_EXEC_ON_NOOP(info->ps.writes_memory) |
+	       ((uint32_t)info->ps.mrt0_is_dual_src <<
+	        AGC_REG_DB_SHADER_CONTROL_DUAL_EXPORT_ENABLE_SHIFT) |
 	       S_02880C_PRIMITIVE_ORDERED_PIXEL_SHADER(info->ps.pops);
 }
 
@@ -1990,9 +1992,23 @@ static OpenAgcPsbcResult compile_shader_internal(
 	}
 	const uint32_t color_attachment_count = pipeline &&
 		pipeline->color_attachment_count ? pipeline->color_attachment_count : 1;
-	for (uint32_t i = 0; i < color_attachment_count; ++i)
+	for (uint32_t i = 0; i < color_attachment_count; ++i) {
 		gfx_state.ps.epilog.spi_shader_col_format |=
 			V_028714_SPI_SHADER_FP16_ABGR << (4u * i);
+		gfx_state.ps.epilog.color_map[i] = i;
+		gfx_state.ps.epilog.colors_needed |= 0xfu << (4u * i);
+	}
+	gfx_state.ps.epilog.mrt0_is_dual_src =
+		pipeline && pipeline->dual_source_blend;
+	if (gfx_state.ps.epilog.mrt0_is_dual_src) {
+		gfx_state.ps.epilog.spi_shader_col_format &= ~0xffu;
+		gfx_state.ps.epilog.spi_shader_col_format |=
+			V_028714_SPI_SHADER_32_ABGR |
+			(V_028714_SPI_SHADER_32_ABGR << 4u);
+		gfx_state.ps.epilog.color_map[1] = 1u;
+		gfx_state.ps.epilog.colors_needed |=
+			(gfx_state.ps.epilog.colors_needed & 0xfu) << 4u;
+	}
 	gfx_state.ps.epilog.color_is_int8 = 0xff;
 	gfx_state.ps.has_epilog = false;
 

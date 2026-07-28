@@ -1,6 +1,7 @@
 #include "openagc_psbc.h"
 
 #include <agc_shader.h>
+#include <agc_registers.h>
 
 #include <assert.h>
 #include <pthread.h>
@@ -116,6 +117,46 @@ static void test_specialization(const uint32_t *spirv, size_t size)
                   outputs[0].shader.size) != 0);
     openagcPsbcFreeOutput(&outputs[0]);
     openagcPsbcFreeOutput(&outputs[1]);
+}
+
+static void test_dual_source_blend(const uint32_t *spirv, size_t size)
+{
+    const OpenAgcPsbcPipelineContext pipeline = {
+        .color_attachment_count = 1,
+        .dual_source_blend = true,
+    };
+    const OpenAgcPsbcCompileInfo info = {
+        .api_version = OPENAGC_PSBC_API_VERSION,
+        .stage = OPENAGC_PSBC_STAGE_FRAGMENT,
+        .spirv = spirv,
+        .spirv_size = size,
+        .entry_point = "main",
+        .pipeline = &pipeline,
+        .optimize = true,
+    };
+    OpenAgcPsbcOutput output = {0};
+    assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
+    validate_record(&output);
+
+    const AgcShaderRecord *record = output.shader.data;
+    const uint32_t *cx = (const uint32_t *)((const uint8_t *)record +
+                                            record->cx_registers);
+    bool found_dual_export = false;
+    bool found_dual_format = false;
+    for (uint32_t i = 0; i < record->num_cx_registers; ++i) {
+        const uint32_t reg = cx[i * 2];
+        const uint32_t value = cx[i * 2 + 1];
+        if (reg == AGC_REG_DB_SHADER_CONTROL)
+            found_dual_export =
+                ((value >> AGC_REG_DB_SHADER_CONTROL_DUAL_EXPORT_ENABLE_SHIFT) &
+                 AGC_REG_DB_SHADER_CONTROL_DUAL_EXPORT_ENABLE_MASK) != 0;
+        else if (reg == AGC_REG_SPI_SHADER_COL_FORMAT)
+            found_dual_format = (value & 0xffu) != 0 &&
+                                (value & 0x0fu) == ((value >> 4) & 0x0fu);
+    }
+    assert(found_dual_export);
+    assert(found_dual_format);
+    openagcPsbcFreeOutput(&output);
 }
 
 static void test_resources(const uint32_t *spirv, size_t size)
@@ -481,7 +522,7 @@ static void test_tessellation_linked_locations(
 
 int main(int argc, char **argv)
 {
-    assert(argc == 12);
+    assert(argc == 13);
     OpenAgcPsbcOutput output;
     memset(&output, 0xa5, sizeof(output));
     assert(openagcPsbcCompile(NULL, &output) ==
@@ -490,7 +531,7 @@ int main(int argc, char **argv)
     size_t vertex_size, fragment_size, compute_size, pre_vertex_size;
     size_t geometry_size, tess_vertex_size, tess_control_size;
     size_t tess_evaluation_size, linked_control_size, linked_evaluation_size;
-    size_t draw_parameters_size;
+    size_t draw_parameters_size, dual_source_size;
     uint32_t *vertex = read_spirv(argv[1], &vertex_size);
     uint32_t *fragment = read_spirv(argv[2], &fragment_size);
     uint32_t *compute = read_spirv(argv[3], &compute_size);
@@ -503,6 +544,7 @@ int main(int argc, char **argv)
     uint32_t *linked_evaluation =
         read_spirv(argv[10], &linked_evaluation_size);
     uint32_t *draw_parameters = read_spirv(argv[11], &draw_parameters_size);
+    uint32_t *dual_source = read_spirv(argv[12], &dual_source_size);
     test_vertex(vertex, vertex_size);
     test_specialization(fragment, fragment_size);
     test_resources(compute, compute_size);
@@ -517,6 +559,8 @@ int main(int argc, char **argv)
         vertex, vertex_size, linked_control, linked_control_size,
         linked_evaluation, linked_evaluation_size);
     test_draw_parameters(draw_parameters, draw_parameters_size);
+    test_dual_source_blend(dual_source, dual_source_size);
+    free(dual_source);
     free(draw_parameters);
     free(linked_evaluation);
     free(linked_control);

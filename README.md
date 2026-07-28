@@ -113,9 +113,15 @@ the embedded Mesa compiler has process-global type state. Input buffers only
 need to remain valid for the duration of the call, and the output is initialized
 on both success and failure.
 
+For PS5 fragment pipelines, `dual_source_blend` preserves the native gfx1013
+MRT0/MRT1 export path, maps the source-index-1 output to the second export, uses
+full 32-bit ABGR exports for unambiguous component pairing, and sets the Oberon
+DB dual-export state. GFX11 paired-lane export swizzling is not used on PS5.
+
 ```c
 OpenAgcPsbcPipelineContext pipeline = {
     .color_attachment_count = 1,
+    .dual_source_blend = true, /* when MRT0 has a source-index-1 output */
 };
 OpenAgcPsbcCompileInfo info = {
     .api_version = OPENAGC_PSBC_API_VERSION,
