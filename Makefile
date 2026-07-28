@@ -410,14 +410,17 @@ MESA_SRCS_C = \
 	src/util/simple_mtx.c \
 	src/util/softfloat.c \
 	src/util/u_call_once.c \
+	src/util/u_cpu_detect.c \
 	src/util/u_debug.c \
 	src/util/u_printf.c \
 	src/util/u_process.c \
+	src/util/u_thread.c \
 	src/util/u_vector.c \
 	src/util/u_worklist.c \
 	src/util/u_dynarray.c \
 	src/util/range_minimum_query.c \
 	src/util/rb_tree.c \
+	src/util/futex.c \
 	src/amd/common/ac_descriptors.c \
 	src/amd/common/ac_formats.c \
 	src/amd/common/gfx10_format_table.c \

@@ -200,6 +200,18 @@ checkout of that repository is a package recipe; run its documented pacbrew
 build/install flow so the files are present in the SDK before linking a final
 PS5 application.
 
+The Prospero archive is self-contained for Mesa utility support: it includes
+CPU capability/thread-affinity support, the PS5 pthread-backed futex
+implementation, and a thread-safe `tmpfile`-backed Mesa memstream replacement.
+BLAKE3 uses its portable
+backend on Prospero so the archive does not leave optional SSE/AVX translation
+units unresolved. These facilities stay private to the compiler archive and do
+not change the public runtime API.
+
+The Prospero archive rule recreates the library before adding objects. This is
+intentional: removing a translation unit from the source list must also remove
+its old member from an existing archive.
+
 ## Testing
 
 The regression tests require `glslangValidator`. They directly exercise the
