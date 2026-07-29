@@ -43,22 +43,22 @@ static void test_vertex(const uint32_t *spirv, size_t size)
     const OpenAgcPsbcVertexAttribute attributes[] = {
         {
             .location = 0,
-            .binding = 0,
+            .binding = 2,
             .offset = 0,
             .stride = 8,
             .format = OPENAGC_PSBC_VERTEX_FORMAT_R32G32_SFLOAT,
         },
         {
             .location = 1,
-            .binding = 1,
-            .offset = 0,
-            .stride = 12,
+            .binding = 0,
+            .offset = 8,
+            .stride = 20,
             .format = OPENAGC_PSBC_VERTEX_FORMAT_R32G32B32_SFLOAT,
             .input_rate = OPENAGC_PSBC_VERTEX_INPUT_RATE_INSTANCE,
             .divisor = 2,
         },
     };
-    const OpenAgcPsbcPipelineContext pipeline = {
+    OpenAgcPsbcPipelineContext pipeline = {
         .vertex_attributes = attributes,
         .vertex_attribute_count = 2,
         .color_attachment_count = 1,
@@ -73,8 +73,10 @@ static void test_vertex(const uint32_t *spirv, size_t size)
         .optimize = true,
     };
     OpenAgcPsbcOutput output = {0};
+    OpenAgcPsbcOutput robust_output = {0};
     assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
     validate_record(&output);
+    assert(output.metadata.vertex_descriptors_per_attribute == 0);
     bool found_vertex_table = false, found_start_instance = false;
     for (uint32_t i = 0; i < output.metadata.user_sgpr_count; ++i)
         if (output.metadata.user_sgprs[i].kind ==
@@ -85,7 +87,15 @@ static void test_vertex(const uint32_t *spirv, size_t size)
             found_start_instance = true;
     assert(found_vertex_table);
     assert(found_start_instance);
+    pipeline.robust_buffer_access = true;
+    assert(openagcPsbcCompile(&info, &robust_output) == OPENAGC_PSBC_SUCCESS);
+    validate_record(&robust_output);
+    assert(robust_output.metadata.vertex_descriptors_per_attribute == 1);
+    assert(output.shader.size != robust_output.shader.size ||
+           memcmp(output.shader.data, robust_output.shader.data,
+                  output.shader.size) != 0);
     openagcPsbcFreeOutput(&output);
+    openagcPsbcFreeOutput(&robust_output);
     assert(!output.shader.data && output.shader.size == 0);
 }
 
@@ -157,6 +167,34 @@ static void test_dual_source_blend(const uint32_t *spirv, size_t size)
     assert(found_dual_export);
     assert(found_dual_format);
     openagcPsbcFreeOutput(&output);
+}
+
+static void test_sample_shading(const uint32_t *spirv, size_t size)
+{
+    OpenAgcPsbcPipelineContext pipeline = {
+        .color_attachment_count = 1,
+        .rasterization_samples = 4,
+        .pixel_shader_sample_count = 1,
+    };
+    const OpenAgcPsbcCompileInfo info = {
+        .api_version = OPENAGC_PSBC_API_VERSION,
+        .stage = OPENAGC_PSBC_STAGE_FRAGMENT,
+        .spirv = spirv,
+        .spirv_size = size,
+        .entry_point = "main",
+        .pipeline = &pipeline,
+        .optimize = true,
+    };
+    OpenAgcPsbcOutput output = {0};
+    assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
+    validate_record(&output);
+    assert(output.metadata.pixel_shader_sample_count == 4);
+    openagcPsbcFreeOutput(&output);
+
+    pipeline.rasterization_samples = 1;
+    pipeline.pixel_shader_sample_count = 4;
+    assert(openagcPsbcCompile(&info, &output) ==
+           OPENAGC_PSBC_ERROR_INVALID_ARGUMENT);
 }
 
 static void test_resources(const uint32_t *spirv, size_t size)
@@ -522,7 +560,7 @@ static void test_tessellation_linked_locations(
 
 int main(int argc, char **argv)
 {
-    assert(argc == 13);
+    assert(argc == 14);
     OpenAgcPsbcOutput output;
     memset(&output, 0xa5, sizeof(output));
     assert(openagcPsbcCompile(NULL, &output) ==
@@ -531,7 +569,7 @@ int main(int argc, char **argv)
     size_t vertex_size, fragment_size, compute_size, pre_vertex_size;
     size_t geometry_size, tess_vertex_size, tess_control_size;
     size_t tess_evaluation_size, linked_control_size, linked_evaluation_size;
-    size_t draw_parameters_size, dual_source_size;
+    size_t draw_parameters_size, dual_source_size, sample_shading_size;
     uint32_t *vertex = read_spirv(argv[1], &vertex_size);
     uint32_t *fragment = read_spirv(argv[2], &fragment_size);
     uint32_t *compute = read_spirv(argv[3], &compute_size);
@@ -545,6 +583,7 @@ int main(int argc, char **argv)
         read_spirv(argv[10], &linked_evaluation_size);
     uint32_t *draw_parameters = read_spirv(argv[11], &draw_parameters_size);
     uint32_t *dual_source = read_spirv(argv[12], &dual_source_size);
+    uint32_t *sample_shading = read_spirv(argv[13], &sample_shading_size);
     test_vertex(vertex, vertex_size);
     test_specialization(fragment, fragment_size);
     test_resources(compute, compute_size);
@@ -560,6 +599,8 @@ int main(int argc, char **argv)
         linked_evaluation, linked_evaluation_size);
     test_draw_parameters(draw_parameters, draw_parameters_size);
     test_dual_source_blend(dual_source, dual_source_size);
+    test_sample_shading(sample_shading, sample_shading_size);
+    free(sample_shading);
     free(dual_source);
     free(draw_parameters);
     free(linked_evaluation);

@@ -56,6 +56,22 @@ mappings, user-SGPR metadata, and the pipeline-specific tessellation layout
 inputs needed by OpenAGC. Release output with
 `openagcPsbcFreeOutput`.
 
+API version 12 adds `rasterization_samples` and
+`pixel_shader_sample_count` pipeline context for 1x/4x gfx1013 pipelines.
+Fragment compilation feeds the corresponding RADV/ACO multisample key and
+reports the effective pixel-shader iteration count in output metadata. A
+shader that uses a sample-qualified input or sample builtin requires one
+iteration per rasterization sample even when the requested count is one;
+explicit sample shading may request 2 or 4 iterations for a 4x target.
+Invalid or unsupported sample-count combinations fail before compilation.
+
+API version 11 adds `robust_buffer_access` pipeline context. Vertex stages use
+RADV's robustness1 per-attribute descriptor lowering, zero the compiler-side
+attribute offset so the runtime can place each descriptor at the attribute
+base, and report `vertex_descriptors_per_attribute` in output metadata. This
+keeps robust vertex bounds tied to each Vulkan attribute instead of widening
+them to the complete binding.
+
 API version 8 adds per-attribute vertex/instance input rate and divisor state.
 Instance-rate attributes use RADV's gfx1013 vertex-input lowering, including
 constant divisors and base-instance addition, so the result does not depend on
@@ -272,9 +288,9 @@ its old member from an existing archive.
 
 The regression tests require `glslangValidator`. They directly exercise the
 public library for VS/PS/CS compilation, specialization constants, descriptor
-and push-constant metadata, independent fused pre-stage specialization, output
-ownership, and concurrent calls. The retained
-CLI suite also verifies that a standalone
+and push-constant metadata, robust per-attribute vertex lowering, independent
+fused pre-stage specialization, output ownership, and concurrent calls. The
+retained CLI suite also verifies that a standalone
 gfx1013 NGG vertex compile lowers an interleaved position/color binding to
 GFX10 buffer loads, exposes the descriptor-table user SGPR, assigns parameter
 export 0, preserves all three channels of a `vec3` varying, and emits Wave32

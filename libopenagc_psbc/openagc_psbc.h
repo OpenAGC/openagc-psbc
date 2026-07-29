@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define OPENAGC_PSBC_API_VERSION 10u
+#define OPENAGC_PSBC_API_VERSION 12u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_SETS 8u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS 128u
 #define OPENAGC_PSBC_MAX_VERTEX_ATTRIBUTES 32u
@@ -97,11 +97,14 @@ typedef struct OpenAgcPsbcPipelineContext {
     uint32_t descriptor_binding_count;
     uint32_t push_constant_size;
     uint32_t color_attachment_count;
+    uint32_t rasterization_samples;
+    uint32_t pixel_shader_sample_count;
     uint32_t tessellation_control_points;
     uint32_t tessellation_patches;
     bool dual_source_blend;
     bool enable_ngg;
     bool wave32;
+    bool robust_buffer_access;
 } OpenAgcPsbcPipelineContext;
 
 typedef struct OpenAgcPsbcCompileInfo {
@@ -183,6 +186,7 @@ typedef struct OpenAgcPsbcMetadata {
     uint32_t local_size_x;
     uint32_t local_size_y;
     uint32_t local_size_z;
+    uint32_t vertex_descriptors_per_attribute;
     uint32_t tessellation_patch_count;
     uint32_t tessellation_input_control_points;
     uint32_t tessellation_output_control_points;
@@ -191,6 +195,7 @@ typedef struct OpenAgcPsbcMetadata {
     uint32_t tessellation_primitive_mode;
     uint32_t tessellation_reads_factors;
     uint32_t tessellation_lds_size;
+    uint32_t pixel_shader_sample_count;
 } OpenAgcPsbcMetadata;
 
 typedef struct OpenAgcPsbcOutput {

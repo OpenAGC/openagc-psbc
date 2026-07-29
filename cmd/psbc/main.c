@@ -1457,11 +1457,28 @@ static void fill_output_metadata(
 	OpenAgcPsbcMetadata* metadata = &output->metadata;
 	metadata->push_constant_size = info->push_constant_size;
 	metadata->inline_push_constant_mask = info->inline_push_constant_mask;
+	if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+		const uint32_t rasterization_samples = pipeline &&
+			pipeline->rasterization_samples ?
+			pipeline->rasterization_samples : 1u;
+		const uint32_t requested_samples = pipeline &&
+			pipeline->pixel_shader_sample_count ?
+			pipeline->pixel_shader_sample_count : 1u;
+		metadata->pixel_shader_sample_count =
+			info->ps.uses_sample_shading ? rasterization_samples :
+			requested_samples;
+	}
 	if (nir->info.stage == MESA_SHADER_COMPUTE) {
 		metadata->local_size_x = nir->info.workgroup_size[0];
 		metadata->local_size_y = nir->info.workgroup_size[1];
 		metadata->local_size_z = nir->info.workgroup_size[2];
 	}
+	const struct radv_shader_info* vertex_info =
+		nir->info.stage == MESA_SHADER_VERTEX ? info :
+		(front_nir && front_nir->info.stage == MESA_SHADER_VERTEX ?
+		 front_info : NULL);
+	metadata->vertex_descriptors_per_attribute =
+		vertex_info && vertex_info->vs.use_per_attribute_vb_descs;
 	if (nir->info.stage == MESA_SHADER_TESS_CTRL) {
 		metadata->tessellation_patch_count = tess_patches;
 		metadata->tessellation_input_control_points = tess_control_points;
@@ -1955,6 +1972,13 @@ static OpenAgcPsbcResult compile_shader_internal(
 	PsbcLayoutStorage interface_layout_storage;
 	const OpenAgcPsbcPipelineContext* pipeline =
 		opts.api_info ? opts.api_info->pipeline : NULL;
+	if (pipeline && pipeline->robust_buffer_access) {
+		stage.key.vertex_robustness1 = stage.stage == MESA_SHADER_VERTEX;
+		pre_stage.key.vertex_robustness1 =
+			pre_stage.stage == MESA_SHADER_VERTEX;
+		interface_stage.key.vertex_robustness1 =
+			interface_stage.stage == MESA_SHADER_VERTEX;
+	}
 	if (!build_shader_layout_from_nir(
 	        nir, &stage.layout, pipeline, &layout_storage) ||
 	    (pre_nir && !build_shader_layout_from_nir(
@@ -1972,13 +1996,24 @@ static OpenAgcPsbcResult compile_shader_internal(
 	fprintf(stderr, "[psbc] gfx_state setup\n");
 	struct radv_graphics_state_key gfx_state = {0};
 	gfx_state.ts.patch_control_points = opts.tess_control_points;
+	const uint32_t rasterization_samples = pipeline &&
+		pipeline->rasterization_samples ? pipeline->rasterization_samples : 1u;
+	const uint32_t pixel_shader_sample_count = pipeline &&
+		pipeline->pixel_shader_sample_count ?
+		pipeline->pixel_shader_sample_count : 1u;
+	gfx_state.ms.rasterization_samples = rasterization_samples;
+	gfx_state.ms.ps_iter_samples = pixel_shader_sample_count;
+	gfx_state.ms.sample_shading_enable = pixel_shader_sample_count > 1u;
+	gfx_state.ms.max_sample_shading_enable =
+		pixel_shader_sample_count == rasterization_samples &&
+		rasterization_samples > 1u;
 	for (uint32_t i = 0; i < opts.num_vertex_attributes; i++) {
 		const VertexAttributeOption* attr = &opts.vertex_attributes[i];
 		gfx_state.vi.attributes_valid |= 1u << attr->location;
 		gfx_state.vi.vertex_attribute_bindings[attr->location] =
 			attr->binding;
 		gfx_state.vi.vertex_attribute_offsets[attr->location] =
-			attr->offset;
+			pipeline && pipeline->robust_buffer_access ? 0u : attr->offset;
 		gfx_state.vi.vertex_attribute_strides[attr->location] =
 			attr->stride;
 		gfx_state.vi.vertex_attribute_formats[attr->location] =
@@ -2338,6 +2373,16 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 	    (pipeline->descriptor_binding_count && !pipeline->descriptor_bindings) ||
 	    pipeline->push_constant_size > 256u ||
 	    pipeline->color_attachment_count > 8u ||
+	    (pipeline->rasterization_samples != 0u &&
+	     pipeline->rasterization_samples != 1u &&
+	     pipeline->rasterization_samples != 4u) ||
+	    (pipeline->pixel_shader_sample_count != 0u &&
+	     pipeline->pixel_shader_sample_count != 1u &&
+	     pipeline->pixel_shader_sample_count != 2u &&
+	     pipeline->pixel_shader_sample_count != 4u) ||
+	    (pipeline->pixel_shader_sample_count >
+	     (pipeline->rasterization_samples ?
+	      pipeline->rasterization_samples : 1u)) ||
 	    !valid_specialization_constants(
 	        compile_info->specialization_constants,
 	        compile_info->specialization_constant_count,
