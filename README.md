@@ -156,6 +156,10 @@ if (result == OPENAGC_PSBC_SUCCESS) {
 openagcPsbcFreeOutput(&output);
 ```
 
+For a 16-bit unsigned-integer attachment, leave dual-source blending disabled
+and set `pipeline.color_export_formats[0]` to
+`OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR`.
+
 `make install` installs the archive and public header using `LIBDIR` and
 `INCLUDEDIR`. The CLI is only a file/argument adapter over this same API.
 
@@ -188,6 +192,10 @@ openagc-psbc -s geometry -f geometry.spv --pre-vertex vertex.spv \
 # Compile a fragment shader
 openagc-psbc -s fragment -f input.spv -o output.sb
 
+# Compile an unsigned-integer fragment export for a 16-bit UINT attachment
+openagc-psbc -s fragment -f uint16.spv -o uint16.sb \
+    --color-export uint16_abgr
+
 # Compile a compute shader
 openagc-psbc -s compute -f input.spv -o output.sb
 
@@ -202,6 +210,13 @@ openagc-psbc -s vertex -f input.spv -o output.sb -vv
 `VGT_SHADER_STAGES_EN.GS_W32_EN`. Fragment and compute shaders use Wave32 by
 default on gfx1013 and emit their corresponding hardware state. Geometry/NGG
 remains Wave64 unless `--wave32` is requested.
+
+Fragment color exports default to `fp16_abgr`. Repeat `--color-export` in
+attachment order when the render-target contract requires another encoding.
+Valid values are `32_r`, `32_gr`, `fp16_abgr`, `uint16_abgr`, `sint16_abgr`,
+and `32_abgr`. Custom export selection cannot be combined with dual-source
+blending. The explicit UINT16/SINT16 forms disable Mesa's 8-bit integer clamp;
+they are not aliases for 8-bit integer attachment exports.
 
 The Wave32 NGG, geometry, and fragment records are hardware-validated by
 OpenAGC's `agc_graphics.elf` on a real PS5 gfx1013. Three consecutive FW 5.50

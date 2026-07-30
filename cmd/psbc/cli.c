@@ -22,6 +22,7 @@ typedef struct CliOptions {
     OpenAgcPsbcPipelineContext pipeline;
     OpenAgcPsbcVertexAttribute
         attributes[OPENAGC_PSBC_MAX_VERTEX_ATTRIBUTES];
+    uint32_t color_export_count;
 } CliOptions;
 
 static void fail(const char *message)
@@ -57,6 +58,20 @@ static OpenAgcPsbcVertexFormat parse_format(const char *name, bool *valid)
     return OPENAGC_PSBC_VERTEX_FORMAT_R32_SFLOAT;
 }
 
+static OpenAgcPsbcColorExportFormat parse_color_export(
+    const char *name, bool *valid)
+{
+    *valid = true;
+    if (!strcmp(name, "32_r")) return OPENAGC_PSBC_COLOR_EXPORT_32_R;
+    if (!strcmp(name, "32_gr")) return OPENAGC_PSBC_COLOR_EXPORT_32_GR;
+    if (!strcmp(name, "fp16_abgr")) return OPENAGC_PSBC_COLOR_EXPORT_FP16_ABGR;
+    if (!strcmp(name, "uint16_abgr")) return OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR;
+    if (!strcmp(name, "sint16_abgr")) return OPENAGC_PSBC_COLOR_EXPORT_SINT16_ABGR;
+    if (!strcmp(name, "32_abgr")) return OPENAGC_PSBC_COLOR_EXPORT_32_ABGR;
+    *valid = false;
+    return OPENAGC_PSBC_COLOR_EXPORT_DEFAULT;
+}
+
 static void parse_attribute(const char *text, OpenAgcPsbcVertexAttribute *attribute)
 {
     char format[32];
@@ -75,6 +90,7 @@ static void show_help(void)
          "  -f FILE -o FILE -s STAGE [-e ENTRY] [-Od] [-vv]\n"
          "  [--ngg-front FILE] [--merged-front FILE]\n"
          "  [--pre-vertex FILE | --pre-tess-eval FILE]\n"
+         "  [--color-export 32_r|32_gr|fp16_abgr|uint16_abgr|sint16_abgr|32_abgr]\n"
          "  [--wave32] [--vertex-attribute LOC:BIND:OFF:STRIDE:FORMAT]");
 }
 
@@ -127,6 +143,15 @@ static CliOptions parse_options(int argc, char **argv)
                 fail("too many vertex attributes");
             parse_attribute(value,
                 &options.attributes[options.pipeline.vertex_attribute_count++]);
+        } else if (!strcmp(arg, "--color-export")) {
+            bool valid = false;
+            if (options.color_export_count >= 8u)
+                fail("too many color exports");
+            OpenAgcPsbcColorExportFormat format =
+                parse_color_export(value, &valid);
+            if (!valid) fail("unsupported color export format");
+            options.pipeline.color_export_formats[options.color_export_count++] =
+                format;
         } else {
             fail("unknown option");
         }

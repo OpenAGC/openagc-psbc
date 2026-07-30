@@ -2028,8 +2028,12 @@ static OpenAgcPsbcResult compile_shader_internal(
 	const uint32_t color_attachment_count = pipeline &&
 		pipeline->color_attachment_count ? pipeline->color_attachment_count : 1;
 	for (uint32_t i = 0; i < color_attachment_count; ++i) {
+		const uint32_t color_export = pipeline &&
+			pipeline->color_export_formats[i] ?
+			pipeline->color_export_formats[i] :
+			V_028714_SPI_SHADER_FP16_ABGR;
 		gfx_state.ps.epilog.spi_shader_col_format |=
-			V_028714_SPI_SHADER_FP16_ABGR << (4u * i);
+			color_export << (4u * i);
 		gfx_state.ps.epilog.color_map[i] = i;
 		gfx_state.ps.epilog.colors_needed |= 0xfu << (4u * i);
 	}
@@ -2045,6 +2049,14 @@ static OpenAgcPsbcResult compile_shader_internal(
 			(gfx_state.ps.epilog.colors_needed & 0xfu) << 4u;
 	}
 	gfx_state.ps.epilog.color_is_int8 = 0xff;
+	for (uint32_t i = 0; i < color_attachment_count; ++i) {
+		const uint32_t color_export = pipeline ?
+			pipeline->color_export_formats[i] :
+			OPENAGC_PSBC_COLOR_EXPORT_DEFAULT;
+		if (color_export == OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR ||
+		    color_export == OPENAGC_PSBC_COLOR_EXPORT_SINT16_ABGR)
+			gfx_state.ps.epilog.color_is_int8 &= ~(1u << i);
+	}
 	gfx_state.ps.has_epilog = false;
 
 	enum radv_pipeline_type pipeline_type =
@@ -2367,12 +2379,30 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 		return OPENAGC_PSBC_ERROR_INVALID_ARGUMENT;
 
 	const OpenAgcPsbcPipelineContext* pipeline = compile_info->pipeline;
+	bool valid_color_exports = true;
+	for (uint32_t i = 0; i < 8u; ++i) {
+		const uint32_t format = pipeline->color_export_formats[i];
+		const bool active = i < (pipeline->color_attachment_count ?
+			pipeline->color_attachment_count : 1u);
+		if ((!active && format != OPENAGC_PSBC_COLOR_EXPORT_DEFAULT) ||
+		    (active && format != OPENAGC_PSBC_COLOR_EXPORT_DEFAULT &&
+		     format != OPENAGC_PSBC_COLOR_EXPORT_32_R &&
+		     format != OPENAGC_PSBC_COLOR_EXPORT_32_GR &&
+		     format != OPENAGC_PSBC_COLOR_EXPORT_FP16_ABGR &&
+		     format != OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR &&
+		     format != OPENAGC_PSBC_COLOR_EXPORT_SINT16_ABGR &&
+		     format != OPENAGC_PSBC_COLOR_EXPORT_32_ABGR))
+			valid_color_exports = false;
+	}
 	if (pipeline->vertex_attribute_count > OPENAGC_PSBC_MAX_VERTEX_ATTRIBUTES ||
 	    pipeline->descriptor_binding_count > OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS ||
 	    (pipeline->vertex_attribute_count && !pipeline->vertex_attributes) ||
 	    (pipeline->descriptor_binding_count && !pipeline->descriptor_bindings) ||
 	    pipeline->push_constant_size > 256u ||
-	    pipeline->color_attachment_count > 8u ||
+	    pipeline->color_attachment_count > 8u || !valid_color_exports ||
+	    (pipeline->dual_source_blend &&
+	     pipeline->color_export_formats[0] !=
+	         OPENAGC_PSBC_COLOR_EXPORT_DEFAULT) ||
 	    (pipeline->rasterization_samples != 0u &&
 	     pipeline->rasterization_samples != 1u &&
 	     pipeline->rasterization_samples != 4u) ||

@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define OPENAGC_PSBC_API_VERSION 12u
+#define OPENAGC_PSBC_API_VERSION 13u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_SETS 8u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS 128u
 #define OPENAGC_PSBC_MAX_VERTEX_ATTRIBUTES 32u
@@ -62,6 +62,16 @@ typedef enum OpenAgcPsbcVertexFormat {
     OPENAGC_PSBC_VERTEX_FORMAT_R16G16B16A16_SFLOAT
 } OpenAgcPsbcVertexFormat;
 
+typedef enum OpenAgcPsbcColorExportFormat {
+    OPENAGC_PSBC_COLOR_EXPORT_DEFAULT = 0,
+    OPENAGC_PSBC_COLOR_EXPORT_32_R = 1,
+    OPENAGC_PSBC_COLOR_EXPORT_32_GR = 2,
+    OPENAGC_PSBC_COLOR_EXPORT_FP16_ABGR = 4,
+    OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR = 7,
+    OPENAGC_PSBC_COLOR_EXPORT_SINT16_ABGR = 8,
+    OPENAGC_PSBC_COLOR_EXPORT_32_ABGR = 9,
+} OpenAgcPsbcColorExportFormat;
+
 typedef struct OpenAgcPsbcSpecializationConstant {
     uint32_t constant_id;
     uint32_t offset;
@@ -97,6 +107,7 @@ typedef struct OpenAgcPsbcPipelineContext {
     uint32_t descriptor_binding_count;
     uint32_t push_constant_size;
     uint32_t color_attachment_count;
+    OpenAgcPsbcColorExportFormat color_export_formats[8];
     uint32_t rasterization_samples;
     uint32_t pixel_shader_sample_count;
     uint32_t tessellation_control_points;

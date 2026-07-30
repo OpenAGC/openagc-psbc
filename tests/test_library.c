@@ -169,6 +169,42 @@ static void test_dual_source_blend(const uint32_t *spirv, size_t size)
     openagcPsbcFreeOutput(&output);
 }
 
+static void test_integer_color_export(const uint32_t *spirv, size_t size)
+{
+    OpenAgcPsbcPipelineContext pipeline = {
+        .color_attachment_count = 1,
+        .color_export_formats = {OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR},
+    };
+    const OpenAgcPsbcCompileInfo info = {
+        .api_version = OPENAGC_PSBC_API_VERSION,
+        .stage = OPENAGC_PSBC_STAGE_FRAGMENT,
+        .spirv = spirv,
+        .spirv_size = size,
+        .entry_point = "main",
+        .pipeline = &pipeline,
+        .optimize = true,
+    };
+    OpenAgcPsbcOutput output = {0};
+    assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
+    validate_record(&output);
+    const AgcShaderRecord *record = output.shader.data;
+    const uint32_t *cx = (const uint32_t *)((const uint8_t *)record +
+                                            record->cx_registers);
+    bool found_format = false;
+    for (uint32_t i = 0; i < record->num_cx_registers; ++i)
+        if (cx[i * 2] == AGC_REG_SPI_SHADER_COL_FORMAT)
+            found_format = cx[i * 2 + 1] ==
+                OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR;
+    assert(found_format);
+    openagcPsbcFreeOutput(&output);
+
+    pipeline.color_export_formats[0] =
+        (OpenAgcPsbcColorExportFormat)6;
+    assert(openagcPsbcCompile(&info, &output) ==
+           OPENAGC_PSBC_ERROR_INVALID_ARGUMENT);
+    assert(!output.shader.data);
+}
+
 static void test_sample_shading(const uint32_t *spirv, size_t size)
 {
     OpenAgcPsbcPipelineContext pipeline = {
@@ -599,6 +635,7 @@ int main(int argc, char **argv)
         linked_evaluation, linked_evaluation_size);
     test_draw_parameters(draw_parameters, draw_parameters_size);
     test_dual_source_blend(dual_source, dual_source_size);
+    test_integer_color_export(fragment, fragment_size);
     test_sample_shading(sample_shading, sample_shading_size);
     free(sample_shading);
     free(dual_source);
