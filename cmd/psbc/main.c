@@ -721,7 +721,7 @@ typedef struct {
  *   [0x60 + sh_size] CX register block (num_cx_regs * 8 bytes)
  *   [..]  Input semantics array
  *   [..]  Output semantics array
- *   [..]  Code body (GCN ISA, 4-byte aligned)
+ *   [..]  Code body (GCN ISA, 256-byte aligned)
  *
  * The AgcShaderRecord uses file offsets as "pointers" — the firmware
  * (sceAgcCreateShader) relocates them to GPU virtual addresses at load time.
@@ -749,7 +749,8 @@ static void write_shader_record(
 		input_offset + num_input_semantics * sizeof(uint32_t);
 	uint32_t code_offset =
 		output_offset + num_output_semantics * sizeof(uint32_t);
-	code_offset = (code_offset + 3u) & ~3u;
+	/* SPI_SHADER_PGM_LO stores the program address in 256-byte units. */
+	code_offset = (code_offset + 255u) & ~255u;
 	const size_t total_size = (size_t)code_offset + code_size;
 	uint8_t* bytes = calloc(1, total_size);
 	if (!bytes)
@@ -1444,19 +1445,146 @@ static void add_user_sgpr(OpenAgcPsbcMetadata* metadata,
 	entry->dword_count = dword_count;
 }
 
+static uint64_t reflection_hash_bytes(
+    uint64_t hash, const void* data, size_t size)
+{
+	const uint8_t* bytes = data;
+	for (size_t i = 0; i < size; ++i) {
+		hash ^= bytes[i];
+		hash *= UINT64_C(1099511628211);
+	}
+	return hash;
+}
+
+static AgcShaderStage reflection_stage(mesa_shader_stage stage)
+{
+	switch (stage) {
+	case MESA_SHADER_VERTEX: return kAgcShaderStageVs;
+	case MESA_SHADER_TESS_CTRL: return kAgcShaderStageHs;
+	case MESA_SHADER_TESS_EVAL: return kAgcShaderStageDs;
+	case MESA_SHADER_GEOMETRY: return kAgcShaderStageGs;
+	case MESA_SHADER_FRAGMENT: return kAgcShaderStagePs;
+	case MESA_SHADER_COMPUTE: return kAgcShaderStageCs;
+	default: return kAgcShaderStageCount;
+	}
+}
+
+static AgcShaderPrimitiveTopology reflection_primitive(enum mesa_prim primitive)
+{
+	switch (primitive) {
+	case MESA_PRIM_POINTS: return AGC_SHADER_PRIMITIVE_POINTS;
+	case MESA_PRIM_LINES: return AGC_SHADER_PRIMITIVE_LINES;
+	case MESA_PRIM_LINE_STRIP: return AGC_SHADER_PRIMITIVE_LINE_STRIP;
+	case MESA_PRIM_TRIANGLES: return AGC_SHADER_PRIMITIVE_TRIANGLES;
+	case MESA_PRIM_TRIANGLE_STRIP:
+		return AGC_SHADER_PRIMITIVE_TRIANGLE_STRIP;
+	case MESA_PRIM_LINES_ADJACENCY:
+		return AGC_SHADER_PRIMITIVE_LINES_ADJACENCY;
+	case MESA_PRIM_TRIANGLES_ADJACENCY:
+		return AGC_SHADER_PRIMITIVE_TRIANGLES_ADJACENCY;
+	default: return AGC_SHADER_PRIMITIVE_UNDEFINED;
+	}
+}
+
+static uint32_t reflection_vertex_component_mask(
+    OpenAgcPsbcVertexFormat format)
+{
+	switch (format) {
+	case OPENAGC_PSBC_VERTEX_FORMAT_R32_SFLOAT:
+		return 0x1u;
+	case OPENAGC_PSBC_VERTEX_FORMAT_R32G32_SFLOAT:
+	case OPENAGC_PSBC_VERTEX_FORMAT_R16G16_SFLOAT:
+		return 0x3u;
+	case OPENAGC_PSBC_VERTEX_FORMAT_R32G32B32_SFLOAT:
+		return 0x7u;
+	default:
+		return 0xfu;
+	}
+}
+
+static AgcShaderComponentClass reflection_component_class(
+    const nir_shader* nir, uint32_t location,
+    OpenAgcPsbcColorExportFormat format)
+{
+	nir_foreach_shader_out_variable(variable, nir) {
+		if (variable->data.location != FRAG_RESULT_DATA0 + location)
+			continue;
+		switch (glsl_get_base_type(glsl_without_array(variable->type))) {
+		case GLSL_TYPE_UINT:
+			return AGC_SHADER_COMPONENT_UINT;
+		case GLSL_TYPE_INT:
+			return AGC_SHADER_COMPONENT_SINT;
+		default:
+			return AGC_SHADER_COMPONENT_FLOAT_OR_NORMALIZED;
+		}
+	}
+	if (format == OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR)
+		return AGC_SHADER_COMPONENT_UINT;
+	if (format == OPENAGC_PSBC_COLOR_EXPORT_SINT16_ABGR)
+		return AGC_SHADER_COMPONENT_SINT;
+	return AGC_SHADER_COMPONENT_FLOAT_OR_NORMALIZED;
+}
+
 static void fill_output_metadata(
     const OpenAgcPsbcPipelineContext* pipeline,
     const PsbcLayoutStorage* layout_storage,
     const struct radv_shader_info* info,
     const struct radv_shader_info* front_info,
+    const struct ac_shader_config* config,
     const struct radv_shader_args* args,
     const nir_shader* nir, const nir_shader* front_nir,
-    OpenAgcPsbcOutput* output, uint32_t tess_control_points,
-    uint32_t tess_patches)
+    const CmdOptions* opts, OpenAgcPsbcOutput* output,
+    uint32_t tess_control_points, uint32_t tess_patches)
 {
 	OpenAgcPsbcMetadata* metadata = &output->metadata;
+	metadata->struct_size = sizeof(*metadata);
+	metadata->version = AGC_SHADER_REFLECTION_VERSION;
+	metadata->stage = reflection_stage(nir->info.stage);
+	metadata->front_stage = kAgcShaderStageCount;
+	metadata->compiler_api_version = OPENAGC_PSBC_API_VERSION;
+	metadata->wave_size = info->wave_size;
+	metadata->hash_algorithm = AGC_SHADER_HASH_FNV1A64;
+	const uint64_t user_varying_mask =
+		~((UINT64_C(1) << VARYING_SLOT_VAR0) - UINT64_C(1));
+	metadata->stage_input_mask = nir->info.inputs_read & user_varying_mask;
+	metadata->stage_output_mask =
+		nir->info.outputs_written & user_varying_mask;
+	metadata->patch_input_mask = nir->info.patch_inputs_read;
+	metadata->patch_output_mask = nir->info.patch_outputs_written;
+	if (output->front_shader.data) {
+		const nir_shader* reflected_front = front_nir ? front_nir : nir;
+		metadata->front_stage = reflection_stage(reflected_front->info.stage);
+		metadata->front_stage_input_mask =
+			reflected_front->info.inputs_read & user_varying_mask;
+		metadata->front_stage_output_mask =
+			reflected_front->info.outputs_written & user_varying_mask;
+		metadata->front_patch_input_mask =
+			reflected_front->info.patch_inputs_read;
+		metadata->front_patch_output_mask =
+			reflected_front->info.patch_outputs_written;
+	}
+	metadata->scratch_bytes_per_wave = config->scratch_bytes_per_wave;
+	metadata->lds_size = info->nir_shared_size;
+	metadata->push_constant_alignment = 4u;
+	if (opts->entrypoint)
+		memcpy(metadata->entry_point, opts->entrypoint,
+		       strlen(opts->entrypoint) + 1u);
+	if (info->is_ngg)
+		metadata->flags |= AGC_SHADER_REFLECTION_NGG_BIT;
+	if (front_info)
+		metadata->flags |= AGC_SHADER_REFLECTION_FUSED_STAGE_BIT;
+	if (pipeline && pipeline->dual_source_blend)
+		metadata->flags |= AGC_SHADER_REFLECTION_DUAL_SOURCE_EXPORT_BIT;
 	metadata->push_constant_size = info->push_constant_size;
 	metadata->inline_push_constant_mask = info->inline_push_constant_mask;
+	if (metadata->push_constant_size != 0u) {
+		AgcShaderPushConstantRange* range =
+			&metadata->push_constant_ranges[0];
+		metadata->push_constant_range_count = 1u;
+		range->size = metadata->push_constant_size;
+		range->alignment = metadata->push_constant_alignment;
+		range->stage_mask = 1u << metadata->stage;
+	}
 	if (nir->info.stage == MESA_SHADER_FRAGMENT) {
 		const uint32_t rasterization_samples = pipeline &&
 			pipeline->rasterization_samples ?
@@ -1467,11 +1595,40 @@ static void fill_output_metadata(
 		metadata->pixel_shader_sample_count =
 			info->ps.uses_sample_shading ? rasterization_samples :
 			requested_samples;
+		if (info->ps.writes_z)
+			metadata->flags |= AGC_SHADER_REFLECTION_WRITES_DEPTH_BIT;
+		if (info->ps.writes_stencil)
+			metadata->flags |= AGC_SHADER_REFLECTION_WRITES_STENCIL_BIT;
+		if (info->ps.uses_sample_shading)
+			metadata->flags |= AGC_SHADER_REFLECTION_USES_SAMPLE_SHADING_BIT;
+		for (uint32_t i = 0; i < AGC_SHADER_MAX_COLOR_EXPORTS; ++i) {
+			const uint32_t write_mask =
+				(info->ps.colors_written >> (i * 4u)) & 0xfu;
+			if (write_mask != 0u)
+				metadata->color_export_count = i + 1u;
+			metadata->color_exports[i].location = i;
+			metadata->color_exports[i].format =
+				(OpenAgcPsbcColorExportFormat)
+				((info->ps.spi_shader_col_format >> (i * 4u)) & 0xfu);
+			metadata->color_exports[i].component_class =
+				reflection_component_class(nir, i,
+					metadata->color_exports[i].format);
+			metadata->color_exports[i].write_mask = write_mask;
+		}
 	}
 	if (nir->info.stage == MESA_SHADER_COMPUTE) {
 		metadata->local_size_x = nir->info.workgroup_size[0];
 		metadata->local_size_y = nir->info.workgroup_size[1];
 		metadata->local_size_z = nir->info.workgroup_size[2];
+	}
+	if (nir->info.stage == MESA_SHADER_GEOMETRY) {
+		metadata->geometry_input_primitive =
+			reflection_primitive(nir->info.gs.input_primitive);
+		metadata->geometry_output_primitive =
+			reflection_primitive(nir->info.gs.output_primitive);
+		metadata->geometry_vertices_in = nir->info.gs.vertices_in;
+		metadata->geometry_vertices_out = nir->info.gs.vertices_out;
+		metadata->geometry_invocations = nir->info.gs.invocations;
 	}
 	const struct radv_shader_info* vertex_info =
 		nir->info.stage == MESA_SHADER_VERTEX ? info :
@@ -1479,6 +1636,15 @@ static void fill_output_metadata(
 		 front_info : NULL);
 	metadata->vertex_descriptors_per_attribute =
 		vertex_info && vertex_info->vs.use_per_attribute_vb_descs;
+	if (vertex_info && pipeline) {
+		metadata->vertex_input_count = pipeline->vertex_attribute_count;
+		for (uint32_t i = 0; i < pipeline->vertex_attribute_count; ++i) {
+			metadata->vertex_inputs[i] = pipeline->vertex_attributes[i];
+			metadata->vertex_inputs[i].component_mask =
+				reflection_vertex_component_mask(
+					pipeline->vertex_attributes[i].format);
+		}
+	}
 	if (nir->info.stage == MESA_SHADER_TESS_CTRL) {
 		metadata->tessellation_patch_count = tess_patches;
 		metadata->tessellation_input_control_points = tess_control_points;
@@ -1501,12 +1667,23 @@ static void fill_output_metadata(
 			(uint32_t)tes_info->tes._primitive_mode;
 		metadata->tessellation_reads_factors =
 			tes_info->tes.reads_tess_factors;
+		if (metadata->tessellation_reads_factors)
+			metadata->flags |=
+				AGC_SHADER_REFLECTION_READS_TESS_FACTORS_BIT;
 	}
 	if (output->shader.data) {
 		const AgcShaderRecord* record = output->shader.data;
+		metadata->shader_record_version = record->version;
 		metadata->code_offset = (uint32_t)record->code;
 		metadata->code_size = metadata->code_offset <= output->shader.size ?
 			(uint32_t)(output->shader.size - metadata->code_offset) : 0;
+	}
+	metadata->code_hash = reflection_hash_bytes(
+		UINT64_C(14695981039346656037), output->shader.data,
+		output->shader.size);
+	if (output->front_shader.data) {
+		metadata->code_hash = reflection_hash_bytes(metadata->code_hash,
+			output->front_shader.data, output->front_shader.size);
 	}
 	if (output->front_shader.data) {
 		const AgcShaderRecord* record = output->front_shader.data;
@@ -1590,6 +1767,39 @@ static void fill_output_metadata(
 			add_user_sgpr(metadata, OPENAGC_PSBC_USER_SGPR_START_INSTANCE,
 			              0, register_offset, 1);
 	}
+	for (uint32_t i = 0; i < metadata->user_sgpr_count; ++i) {
+		switch (metadata->user_sgprs[i].kind) {
+		case OPENAGC_PSBC_USER_SGPR_BASE_VERTEX:
+			metadata->system_sgpr_mask |=
+				AGC_SHADER_SYSTEM_SGPR_BASE_VERTEX_BIT;
+			break;
+		case OPENAGC_PSBC_USER_SGPR_START_INSTANCE:
+			metadata->system_sgpr_mask |=
+				AGC_SHADER_SYSTEM_SGPR_START_INSTANCE_BIT;
+			break;
+		case OPENAGC_PSBC_USER_SGPR_DRAW_INDEX:
+			metadata->system_sgpr_mask |=
+				AGC_SHADER_SYSTEM_SGPR_DRAW_INDEX_BIT;
+			break;
+		default:
+			break;
+		}
+	}
+	if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_WORKGROUP_ID))
+		metadata->system_sgpr_mask |=
+			AGC_SHADER_SYSTEM_SGPR_WORKGROUP_ID_BIT;
+	if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_NUM_WORKGROUPS))
+		metadata->system_sgpr_mask |=
+			AGC_SHADER_SYSTEM_SGPR_NUM_WORKGROUPS_BIT;
+	uint64_t linkage_hash = UINT64_C(14695981039346656037);
+	linkage_hash = reflection_hash_bytes(linkage_hash,
+		&metadata->stage_input_mask, sizeof(metadata->stage_input_mask));
+	linkage_hash = reflection_hash_bytes(linkage_hash,
+		&metadata->stage_output_mask, sizeof(metadata->stage_output_mask));
+	linkage_hash = reflection_hash_bytes(linkage_hash,
+		&metadata->patch_input_mask, sizeof(metadata->patch_input_mask));
+	metadata->stage_linkage_hash = reflection_hash_bytes(linkage_hash,
+		&metadata->patch_output_mask, sizeof(metadata->patch_output_mask));
 }
 
 static void mark_linked_tessellation_io(
@@ -2296,7 +2506,8 @@ static OpenAgcPsbcResult compile_shader_internal(
 	buildshaderbinary(&buildctx, code, code_dw, front_code, front_code_dw);
 	fill_output_metadata(pipeline, &layout_storage, &binary->info,
 	                     front_binary ? &front_binary->info : NULL,
-	                     &stage.args, nir, pre_nir, output,
+	                     &binary->config, &stage.args, nir, pre_nir, &opts,
+	                     output,
 	                     opts.tess_control_points,
 	                     opts.tess_patches);
 	free(front_binary);
@@ -2370,6 +2581,7 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 	if (!compile_info ||
 	    compile_info->api_version != OPENAGC_PSBC_API_VERSION ||
 	    !compile_info->spirv || !compile_info->entry_point ||
+	    strlen(compile_info->entry_point) >= AGC_SHADER_ENTRY_POINT_SIZE ||
 	    !compile_info->pipeline)
 		return OPENAGC_PSBC_ERROR_INVALID_ARGUMENT;
 	if ((compile_info->pre_spirv == NULL) != (compile_info->pre_spirv_size == 0))

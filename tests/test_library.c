@@ -34,8 +34,19 @@ static void validate_record(const OpenAgcPsbcOutput *output)
     assert(record->version == AGC_SHADER_RECORD_VERSION_GEN5);
     assert(record->code >= sizeof(*record));
     assert(record->code < output->shader.size);
+    assert((record->code & 255u) == 0u);
     assert(output->metadata.code_offset == record->code);
     assert(output->metadata.code_size == output->shader.size - record->code);
+    assert(output->metadata.struct_size == sizeof(output->metadata));
+    assert(output->metadata.version == AGC_SHADER_REFLECTION_VERSION);
+    assert(output->metadata.compiler_api_version == OPENAGC_PSBC_API_VERSION);
+    assert(output->metadata.shader_record_version == record->version);
+    assert(output->metadata.stage < kAgcShaderStageCount);
+    assert(output->metadata.wave_size == 32 ||
+           output->metadata.wave_size == 64);
+    assert(output->metadata.hash_algorithm == AGC_SHADER_HASH_FNV1A64);
+    assert(output->metadata.code_hash != 0);
+    assert(strcmp(output->metadata.entry_point, "main") == 0);
 }
 
 static void test_vertex(const uint32_t *spirv, size_t size)
@@ -77,6 +88,12 @@ static void test_vertex(const uint32_t *spirv, size_t size)
     assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
     validate_record(&output);
     assert(output.metadata.vertex_descriptors_per_attribute == 0);
+    assert(output.metadata.stage == kAgcShaderStageVs);
+    assert(output.metadata.vertex_input_count == 2);
+    assert(output.metadata.vertex_inputs[0].location == 0);
+    assert(output.metadata.vertex_inputs[0].component_mask == 0x3);
+    assert(output.metadata.vertex_inputs[1].location == 1);
+    assert(output.metadata.vertex_inputs[1].component_mask == 0x7);
     bool found_vertex_table = false, found_start_instance = false;
     for (uint32_t i = 0; i < output.metadata.user_sgpr_count; ++i)
         if (output.metadata.user_sgprs[i].kind ==
@@ -196,6 +213,13 @@ static void test_integer_color_export(const uint32_t *spirv, size_t size)
             found_format = cx[i * 2 + 1] ==
                 OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR;
     assert(found_format);
+    assert(output.metadata.stage == kAgcShaderStagePs);
+    assert(output.metadata.color_export_count == 1);
+    assert(output.metadata.color_exports[0].format ==
+           AGC_SHADER_COLOR_EXPORT_UINT16_ABGR);
+    assert(output.metadata.color_exports[0].component_class ==
+           AGC_SHADER_COMPONENT_UINT);
+    assert(output.metadata.color_exports[0].write_mask != 0);
     openagcPsbcFreeOutput(&output);
 
     pipeline.color_export_formats[0] =
@@ -263,6 +287,10 @@ static void test_resources(const uint32_t *spirv, size_t size)
     assert(output.metadata.descriptor_mappings[0].binding == 3);
     assert(output.metadata.descriptor_mappings[0].byte_stride == 16);
     assert(output.metadata.push_constant_size == 4);
+    assert(output.metadata.push_constant_range_count == 1);
+    assert(output.metadata.push_constant_ranges[0].offset == 0);
+    assert(output.metadata.push_constant_ranges[0].size == 4);
+    assert(output.metadata.push_constant_ranges[0].alignment == 4);
     assert(output.metadata.local_size_x == 1);
     assert(output.metadata.local_size_y == 1);
     assert(output.metadata.local_size_z == 1);
@@ -276,6 +304,7 @@ static void test_resources(const uint32_t *spirv, size_t size)
             OPENAGC_PSBC_USER_SGPR_INLINE_PUSH_CONSTANT;
     }
     assert(found_set && found_push);
+    assert(output.metadata.stage == kAgcShaderStageCs);
     openagcPsbcFreeOutput(&output);
 }
 
@@ -316,6 +345,12 @@ static void test_draw_parameters(const uint32_t *spirv, size_t size)
     assert(base_vertex != UINT32_MAX);
     assert(draw_index == base_vertex + 1);
     assert(start_instance == draw_index + 1);
+    assert(output.metadata.system_sgpr_mask &
+           AGC_SHADER_SYSTEM_SGPR_BASE_VERTEX_BIT);
+    assert(output.metadata.system_sgpr_mask &
+           AGC_SHADER_SYSTEM_SGPR_DRAW_INDEX_BIT);
+    assert(output.metadata.system_sgpr_mask &
+           AGC_SHADER_SYSTEM_SGPR_START_INSTANCE_BIT);
     openagcPsbcFreeOutput(&output);
 }
 
@@ -406,6 +441,14 @@ static void test_pre_stage_specialization(const uint32_t *vertex,
         assert(openagcPsbcCompile(&info, &outputs[i]) == OPENAGC_PSBC_SUCCESS);
         validate_record(&outputs[i]);
         assert(outputs[i].front_shader.data && outputs[i].front_shader.size);
+        assert(outputs[i].metadata.front_stage == kAgcShaderStageVs);
+        assert(outputs[i].metadata.geometry_input_primitive ==
+               AGC_SHADER_PRIMITIVE_TRIANGLES);
+        assert(outputs[i].metadata.geometry_output_primitive ==
+               AGC_SHADER_PRIMITIVE_TRIANGLE_STRIP);
+        assert(outputs[i].metadata.geometry_vertices_in == 3);
+        assert(outputs[i].metadata.geometry_vertices_out == 3);
+        assert(outputs[i].metadata.geometry_invocations == 1);
     }
     assert(outputs[0].front_shader.size != outputs[1].front_shader.size ||
            memcmp(outputs[0].front_shader.data, outputs[1].front_shader.data,
@@ -517,6 +560,16 @@ static void test_tessellation_metadata(const uint32_t *vertex,
     assert(control.front_shader.data && control.front_shader.size);
     assert(geometry_output.front_shader.data &&
            geometry_output.front_shader.size);
+    assert(control.metadata.front_stage == kAgcShaderStageVs);
+    assert(evaluation.metadata.front_stage == kAgcShaderStageDs);
+    assert(geometry_output.metadata.front_stage == kAgcShaderStageDs);
+    assert(geometry_output.metadata.geometry_input_primitive ==
+           AGC_SHADER_PRIMITIVE_TRIANGLES);
+    assert(geometry_output.metadata.geometry_output_primitive ==
+           AGC_SHADER_PRIMITIVE_TRIANGLE_STRIP);
+    assert(geometry_output.metadata.geometry_vertices_in == 3);
+    assert(geometry_output.metadata.geometry_vertices_out == 3);
+    assert(geometry_output.metadata.geometry_invocations == 1);
     assert(control.metadata.tessellation_patch_count == 8);
     assert(control.metadata.tessellation_input_control_points == 3);
     assert(control.metadata.tessellation_output_control_points == 3);

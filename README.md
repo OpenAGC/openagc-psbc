@@ -9,10 +9,87 @@ binary format that `sceAgcCreateShader` consumes.
 The PS5 GPU is gfx1013 (Oberon, custom GFX10). The compiler targets this GPU
 exclusively — no PS4 legacy targets.
 
+## Role in the OpenAGC Runtime
+
+`openagc-psbc` is the shader compiler and reflection producer for OpenAGC. It
+must remain the single source of compiler-backed shader ABI facts; OpenAGC,
+Vulkan-PS5, samples, and game ports must not independently guess user-SGPR,
+descriptor-table, color-export, wave-size, tessellation, or fused-stage state.
+
+The compiler has two outputs with different roles:
+
+- `AgcShaderRecord` and executable bytes are the low-level Sony-compatible
+  artifacts consumed by the existing shader loaders and binders.
+- `OpenAgcPsbcMetadata` aliases the shared, versioned
+  `AgcShaderReflection` application-runtime contract used to
+  validate and create native `AgcShader`, `AgcGraphicsPipeline`, and
+  `AgcComputePipeline` objects.
+
+The native OpenAGC runtime described in `../OpenAGC/PLAN.md` consumes this
+contract for shader and pipeline creation. Ordinary applications should create
+OpenAGC shaders and pipelines instead of calling compiler-specific APIs and
+manually translating the result into PM4 state. Vulkan-PS5 remains a
+standards translation layer: it supplies SPIR-V and Vulkan pipeline context,
+then consumes the same versioned OpenAGC reflection contract rather than
+defining a second shader ABI.
+
+Every emitted code body starts at a 256-byte record offset, matching
+`SPI_SHADER_PGM_LO` address units and the native runtime's GPU-program
+alignment requirement.
+
+Reflection must describe every compiler-derived requirement needed for safe
+pipeline creation, including:
+
+- Stage, entry point, compiler/API version, code hash, and effective wave size.
+- Direct and indirect descriptor/resource-table mappings.
+- Push-constant ranges and alignment.
+- User- and system-SGPR placement, including draw and dispatch builtins.
+- Vertex input and interpolation requirements.
+- Pixel color exports, component types, write masks, MRT use, and dual-source
+  behavior.
+- Local size, scratch, LDS, tessellation/offchip, geometry/NGG, fused-stage,
+  and adjacent-stage linkage requirements.
+
+OpenAGC pipeline creation must reject reflection/version, descriptor,
+attachment/export, blend, sample-count, wave, or stage-linkage mismatches
+before emitting commands. In particular, FP/normalized exports are not
+interchangeable with UINT/SINT attachments and integer render targets are not
+blendable.
+
+Compiler/runtime evolution follows these rules:
+
+1. Version public compile inputs and output metadata independently from the
+   binary shader-record version.
+2. Append fields with explicit size/version negotiation and reserved-zero
+   behavior; never silently reinterpret an existing field.
+3. Add regression fixtures for both accepted and rejected pipeline contracts.
+4. Keep firmware selection, GPU allocation, resource-state tracking, PM4
+   emission, queue submission, waits, and presentation outside the compiler.
+5. Preserve the CLI and direct library API for tooling, offline compilation,
+   diagnostics, and low-level consumers after the native runtime becomes the
+   recommended application surface.
+
+Integration work proceeds in this order:
+
+1. Preserve the API version 12 inputs, shader-record bytes, and existing
+   Vulkan-PS5/OpenAGC hardware fixtures as the compatibility baseline.
+2. API version 14 shares `AgcShaderReflection` with OpenAGC and emits stage,
+   entry, version/hash, wave, export, descriptor, push-range, SGPR,
+   scratch/LDS, sample, NGG/fused, and stage-linkage facts.
+3. Add compiler fixtures for valid and invalid render-target/export,
+   integer-blend, descriptor, vertex-input, wave, tessellation, geometry/NGG,
+   and fused-stage combinations.
+4. The opt-in `OpenAGC` combined-tree integration target consumes compiler
+   output to create native graphics and compute pipelines without sample-local
+   register knowledge.
+5. Migrate Vulkan-PS5 to those native pipeline objects only after the contract
+   is stable; preserve direct compiler-library tests as a lower-level oracle.
+
 ## Features
 
 - SPIR-V input → NIR → ACO → GCN ISA → PS5 AGC Shader Binary output
-- Vertex, Geometry, Pixel (Fragment), and Compute shaders supported
+- Vertex, Geometry, Hull/Tessellation-Control, Domain/Tessellation-Evaluation,
+  Pixel (Fragment), and Compute shaders supported
 - Opt-in gfx1013 no-GS NGG lowering with GS-front/GS-back AGC records
 - Merged gfx1013 VS+GS NGG compilation for API geometry shaders
 - Target: PS5 (gfx1013/Oberon, `GFX10` + `CHIP_GFX1013`)
@@ -46,8 +123,11 @@ The compiler produces a binary file with the following layout:
 
 ### Runtime library
 
-`make` now produces `libopenagc_psbc.a` as well as the `psbc` CLI. Applications
-include `openagc_psbc.h` and call `openagcPsbcCompile` during pipeline creation.
+`make` now produces `libopenagc_psbc.a` as well as the `psbc` CLI. Current
+low-level consumers include `openagc_psbc.h` and call `openagcPsbcCompile`
+during pipeline creation. The future native OpenAGC pipeline API will own this
+translation for ordinary applications while retaining this direct interface
+for tools and expert use.
 The API accepts the SPIR-V stage and entry point, Vulkan-style specialization
 constants, vertex attributes, descriptor-set bindings, push-constant size,
 color-attachment count, and the geometry/tessellation fusion context. It

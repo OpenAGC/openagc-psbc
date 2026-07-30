@@ -6,16 +6,18 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <agc_types.h>
+#include <openagc/shader_reflection.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define OPENAGC_PSBC_API_VERSION 13u
+#define OPENAGC_PSBC_API_VERSION AGC_SHADER_COMPILER_API_VERSION
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_SETS 8u
-#define OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS 128u
-#define OPENAGC_PSBC_MAX_VERTEX_ATTRIBUTES 32u
-#define OPENAGC_PSBC_MAX_USER_SGPRS 64u
+#define OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS \
+    AGC_SHADER_MAX_DESCRIPTOR_BINDINGS
+#define OPENAGC_PSBC_MAX_VERTEX_ATTRIBUTES AGC_SHADER_MAX_VERTEX_INPUTS
+#define OPENAGC_PSBC_MAX_USER_SGPRS AGC_SHADER_MAX_USER_SGPRS
 #define OPENAGC_PSBC_MAX_SPECIALIZATION_CONSTANTS 256u
 
 typedef enum OpenAgcPsbcResult {
@@ -40,37 +42,55 @@ typedef enum OpenAgcPsbcStage {
     OPENAGC_PSBC_STAGE_COMPUTE
 } OpenAgcPsbcStage;
 
-typedef enum OpenAgcPsbcDescriptorType {
-    OPENAGC_PSBC_DESCRIPTOR_SAMPLER = 0,
-    OPENAGC_PSBC_DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
-    OPENAGC_PSBC_DESCRIPTOR_SAMPLED_IMAGE,
-    OPENAGC_PSBC_DESCRIPTOR_STORAGE_IMAGE,
-    OPENAGC_PSBC_DESCRIPTOR_UNIFORM_TEXEL_BUFFER,
-    OPENAGC_PSBC_DESCRIPTOR_STORAGE_TEXEL_BUFFER,
-    OPENAGC_PSBC_DESCRIPTOR_UNIFORM_BUFFER,
-    OPENAGC_PSBC_DESCRIPTOR_STORAGE_BUFFER,
-    OPENAGC_PSBC_DESCRIPTOR_INPUT_ATTACHMENT
-} OpenAgcPsbcDescriptorType;
+typedef AgcShaderDescriptorType OpenAgcPsbcDescriptorType;
+#define OPENAGC_PSBC_DESCRIPTOR_SAMPLER \
+    AGC_SHADER_DESCRIPTOR_SAMPLER
+#define OPENAGC_PSBC_DESCRIPTOR_COMBINED_IMAGE_SAMPLER \
+    AGC_SHADER_DESCRIPTOR_COMBINED_IMAGE_SAMPLER
+#define OPENAGC_PSBC_DESCRIPTOR_SAMPLED_IMAGE \
+    AGC_SHADER_DESCRIPTOR_SAMPLED_IMAGE
+#define OPENAGC_PSBC_DESCRIPTOR_STORAGE_IMAGE \
+    AGC_SHADER_DESCRIPTOR_STORAGE_IMAGE
+#define OPENAGC_PSBC_DESCRIPTOR_UNIFORM_TEXEL_BUFFER \
+    AGC_SHADER_DESCRIPTOR_UNIFORM_TEXEL_BUFFER
+#define OPENAGC_PSBC_DESCRIPTOR_STORAGE_TEXEL_BUFFER \
+    AGC_SHADER_DESCRIPTOR_STORAGE_TEXEL_BUFFER
+#define OPENAGC_PSBC_DESCRIPTOR_UNIFORM_BUFFER \
+    AGC_SHADER_DESCRIPTOR_UNIFORM_BUFFER
+#define OPENAGC_PSBC_DESCRIPTOR_STORAGE_BUFFER \
+    AGC_SHADER_DESCRIPTOR_STORAGE_BUFFER
+#define OPENAGC_PSBC_DESCRIPTOR_INPUT_ATTACHMENT \
+    AGC_SHADER_DESCRIPTOR_INPUT_ATTACHMENT
 
-typedef enum OpenAgcPsbcVertexFormat {
-    OPENAGC_PSBC_VERTEX_FORMAT_R32_SFLOAT = 0,
-    OPENAGC_PSBC_VERTEX_FORMAT_R32G32_SFLOAT,
-    OPENAGC_PSBC_VERTEX_FORMAT_R32G32B32_SFLOAT,
-    OPENAGC_PSBC_VERTEX_FORMAT_R32G32B32A32_SFLOAT,
-    OPENAGC_PSBC_VERTEX_FORMAT_R8G8B8A8_UNORM,
-    OPENAGC_PSBC_VERTEX_FORMAT_R16G16_SFLOAT,
-    OPENAGC_PSBC_VERTEX_FORMAT_R16G16B16A16_SFLOAT
-} OpenAgcPsbcVertexFormat;
+typedef AgcShaderVertexFormat OpenAgcPsbcVertexFormat;
+#define OPENAGC_PSBC_VERTEX_FORMAT_R32_SFLOAT \
+    AGC_SHADER_VERTEX_FORMAT_R32_SFLOAT
+#define OPENAGC_PSBC_VERTEX_FORMAT_R32G32_SFLOAT \
+    AGC_SHADER_VERTEX_FORMAT_R32G32_SFLOAT
+#define OPENAGC_PSBC_VERTEX_FORMAT_R32G32B32_SFLOAT \
+    AGC_SHADER_VERTEX_FORMAT_R32G32B32_SFLOAT
+#define OPENAGC_PSBC_VERTEX_FORMAT_R32G32B32A32_SFLOAT \
+    AGC_SHADER_VERTEX_FORMAT_R32G32B32A32_SFLOAT
+#define OPENAGC_PSBC_VERTEX_FORMAT_R8G8B8A8_UNORM \
+    AGC_SHADER_VERTEX_FORMAT_R8G8B8A8_UNORM
+#define OPENAGC_PSBC_VERTEX_FORMAT_R16G16_SFLOAT \
+    AGC_SHADER_VERTEX_FORMAT_R16G16_SFLOAT
+#define OPENAGC_PSBC_VERTEX_FORMAT_R16G16B16A16_SFLOAT \
+    AGC_SHADER_VERTEX_FORMAT_R16G16B16A16_SFLOAT
 
-typedef enum OpenAgcPsbcColorExportFormat {
-    OPENAGC_PSBC_COLOR_EXPORT_DEFAULT = 0,
-    OPENAGC_PSBC_COLOR_EXPORT_32_R = 1,
-    OPENAGC_PSBC_COLOR_EXPORT_32_GR = 2,
-    OPENAGC_PSBC_COLOR_EXPORT_FP16_ABGR = 4,
-    OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR = 7,
-    OPENAGC_PSBC_COLOR_EXPORT_SINT16_ABGR = 8,
-    OPENAGC_PSBC_COLOR_EXPORT_32_ABGR = 9,
-} OpenAgcPsbcColorExportFormat;
+typedef AgcShaderColorExportFormat OpenAgcPsbcColorExportFormat;
+#define OPENAGC_PSBC_COLOR_EXPORT_DEFAULT \
+    AGC_SHADER_COLOR_EXPORT_DEFAULT
+#define OPENAGC_PSBC_COLOR_EXPORT_32_R AGC_SHADER_COLOR_EXPORT_32_R
+#define OPENAGC_PSBC_COLOR_EXPORT_32_GR AGC_SHADER_COLOR_EXPORT_32_GR
+#define OPENAGC_PSBC_COLOR_EXPORT_FP16_ABGR \
+    AGC_SHADER_COLOR_EXPORT_FP16_ABGR
+#define OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR \
+    AGC_SHADER_COLOR_EXPORT_UINT16_ABGR
+#define OPENAGC_PSBC_COLOR_EXPORT_SINT16_ABGR \
+    AGC_SHADER_COLOR_EXPORT_SINT16_ABGR
+#define OPENAGC_PSBC_COLOR_EXPORT_32_ABGR \
+    AGC_SHADER_COLOR_EXPORT_32_ABGR
 
 typedef struct OpenAgcPsbcSpecializationConstant {
     uint32_t constant_id;
@@ -85,20 +105,12 @@ typedef struct OpenAgcPsbcDescriptorBinding {
     uint32_t array_size;
 } OpenAgcPsbcDescriptorBinding;
 
-typedef enum OpenAgcPsbcVertexInputRate {
-    OPENAGC_PSBC_VERTEX_INPUT_RATE_VERTEX = 0,
-    OPENAGC_PSBC_VERTEX_INPUT_RATE_INSTANCE = 1,
-} OpenAgcPsbcVertexInputRate;
-
-typedef struct OpenAgcPsbcVertexAttribute {
-    uint32_t location;
-    uint32_t binding;
-    uint32_t offset;
-    uint32_t stride;
-    OpenAgcPsbcVertexFormat format;
-    OpenAgcPsbcVertexInputRate input_rate;
-    uint32_t divisor;
-} OpenAgcPsbcVertexAttribute;
+typedef AgcShaderVertexInputRate OpenAgcPsbcVertexInputRate;
+#define OPENAGC_PSBC_VERTEX_INPUT_RATE_VERTEX \
+    AGC_SHADER_VERTEX_INPUT_RATE_VERTEX
+#define OPENAGC_PSBC_VERTEX_INPUT_RATE_INSTANCE \
+    AGC_SHADER_VERTEX_INPUT_RATE_INSTANCE
+typedef AgcShaderVertexInput OpenAgcPsbcVertexAttribute;
 
 typedef struct OpenAgcPsbcPipelineContext {
     const OpenAgcPsbcVertexAttribute *vertex_attributes;
@@ -155,59 +167,26 @@ typedef struct OpenAgcPsbcBinary {
     size_t size;
 } OpenAgcPsbcBinary;
 
-typedef enum OpenAgcPsbcUserSgprKind {
-    OPENAGC_PSBC_USER_SGPR_DESCRIPTOR_SET = 0,
-    OPENAGC_PSBC_USER_SGPR_PUSH_CONSTANT_POINTER,
-    OPENAGC_PSBC_USER_SGPR_INLINE_PUSH_CONSTANT,
-    OPENAGC_PSBC_USER_SGPR_VERTEX_BUFFER_TABLE,
-    OPENAGC_PSBC_USER_SGPR_BASE_VERTEX,
-    OPENAGC_PSBC_USER_SGPR_START_INSTANCE,
-    OPENAGC_PSBC_USER_SGPR_INDIRECT_DESCRIPTOR_SETS,
-    OPENAGC_PSBC_USER_SGPR_DRAW_INDEX
-} OpenAgcPsbcUserSgprKind;
-
-typedef struct OpenAgcPsbcUserSgpr {
-    OpenAgcPsbcUserSgprKind kind;
-    uint32_t index;
-    uint32_t register_offset;
-    uint32_t dword_count;
-} OpenAgcPsbcUserSgpr;
-
-typedef struct OpenAgcPsbcDescriptorMapping {
-    uint32_t set;
-    uint32_t binding;
-    OpenAgcPsbcDescriptorType type;
-    uint32_t array_size;
-    uint32_t byte_offset;
-    uint32_t byte_stride;
-} OpenAgcPsbcDescriptorMapping;
-
-typedef struct OpenAgcPsbcMetadata {
-    uint32_t descriptor_mapping_count;
-    OpenAgcPsbcDescriptorMapping
-        descriptor_mappings[OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS];
-    uint32_t user_sgpr_count;
-    OpenAgcPsbcUserSgpr user_sgprs[OPENAGC_PSBC_MAX_USER_SGPRS];
-    uint32_t push_constant_size;
-    uint64_t inline_push_constant_mask;
-    uint32_t code_offset;
-    uint32_t code_size;
-    uint32_t front_code_offset;
-    uint32_t front_code_size;
-    uint32_t local_size_x;
-    uint32_t local_size_y;
-    uint32_t local_size_z;
-    uint32_t vertex_descriptors_per_attribute;
-    uint32_t tessellation_patch_count;
-    uint32_t tessellation_input_control_points;
-    uint32_t tessellation_output_control_points;
-    uint32_t tessellation_vertex_output_count;
-    uint32_t tessellation_control_output_count;
-    uint32_t tessellation_primitive_mode;
-    uint32_t tessellation_reads_factors;
-    uint32_t tessellation_lds_size;
-    uint32_t pixel_shader_sample_count;
-} OpenAgcPsbcMetadata;
+typedef AgcShaderUserSgprKind OpenAgcPsbcUserSgprKind;
+#define OPENAGC_PSBC_USER_SGPR_DESCRIPTOR_SET \
+    AGC_SHADER_USER_SGPR_DESCRIPTOR_SET
+#define OPENAGC_PSBC_USER_SGPR_PUSH_CONSTANT_POINTER \
+    AGC_SHADER_USER_SGPR_PUSH_CONSTANT_POINTER
+#define OPENAGC_PSBC_USER_SGPR_INLINE_PUSH_CONSTANT \
+    AGC_SHADER_USER_SGPR_INLINE_PUSH_CONSTANT
+#define OPENAGC_PSBC_USER_SGPR_VERTEX_BUFFER_TABLE \
+    AGC_SHADER_USER_SGPR_VERTEX_BUFFER_TABLE
+#define OPENAGC_PSBC_USER_SGPR_BASE_VERTEX \
+    AGC_SHADER_USER_SGPR_BASE_VERTEX
+#define OPENAGC_PSBC_USER_SGPR_START_INSTANCE \
+    AGC_SHADER_USER_SGPR_START_INSTANCE
+#define OPENAGC_PSBC_USER_SGPR_INDIRECT_DESCRIPTOR_SETS \
+    AGC_SHADER_USER_SGPR_INDIRECT_DESCRIPTOR_SETS
+#define OPENAGC_PSBC_USER_SGPR_DRAW_INDEX \
+    AGC_SHADER_USER_SGPR_DRAW_INDEX
+typedef AgcShaderUserSgpr OpenAgcPsbcUserSgpr;
+typedef AgcShaderDescriptorMapping OpenAgcPsbcDescriptorMapping;
+typedef AgcShaderReflection OpenAgcPsbcMetadata;
 
 typedef struct OpenAgcPsbcOutput {
     OpenAgcPsbcBinary shader;
