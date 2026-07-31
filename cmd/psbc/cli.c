@@ -12,6 +12,8 @@ typedef struct CliOptions {
     const char *pre_input_path;
     const char *output_path;
     const char *front_output_path;
+    const char *reflection_header_path;
+    const char *reflection_symbol;
     const char *entry_point;
     OpenAgcPsbcStage stage;
     OpenAgcPsbcStage pre_stage;
@@ -22,6 +24,8 @@ typedef struct CliOptions {
     OpenAgcPsbcPipelineContext pipeline;
     OpenAgcPsbcVertexAttribute
         attributes[OPENAGC_PSBC_MAX_VERTEX_ATTRIBUTES];
+    OpenAgcPsbcDescriptorBinding
+        descriptor_bindings[OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS];
     uint32_t color_export_count;
 } CliOptions;
 
@@ -72,6 +76,31 @@ static OpenAgcPsbcColorExportFormat parse_color_export(
     return OPENAGC_PSBC_COLOR_EXPORT_DEFAULT;
 }
 
+static OpenAgcPsbcDescriptorType parse_descriptor_type(
+    const char *name, bool *valid)
+{
+    *valid = true;
+    if (!strcmp(name, "sampler")) return OPENAGC_PSBC_DESCRIPTOR_SAMPLER;
+    if (!strcmp(name, "combined-image-sampler"))
+        return OPENAGC_PSBC_DESCRIPTOR_COMBINED_IMAGE_SAMPLER;
+    if (!strcmp(name, "sampled-image"))
+        return OPENAGC_PSBC_DESCRIPTOR_SAMPLED_IMAGE;
+    if (!strcmp(name, "storage-image"))
+        return OPENAGC_PSBC_DESCRIPTOR_STORAGE_IMAGE;
+    if (!strcmp(name, "uniform-texel-buffer"))
+        return OPENAGC_PSBC_DESCRIPTOR_UNIFORM_TEXEL_BUFFER;
+    if (!strcmp(name, "storage-texel-buffer"))
+        return OPENAGC_PSBC_DESCRIPTOR_STORAGE_TEXEL_BUFFER;
+    if (!strcmp(name, "uniform-buffer"))
+        return OPENAGC_PSBC_DESCRIPTOR_UNIFORM_BUFFER;
+    if (!strcmp(name, "storage-buffer"))
+        return OPENAGC_PSBC_DESCRIPTOR_STORAGE_BUFFER;
+    if (!strcmp(name, "input-attachment"))
+        return OPENAGC_PSBC_DESCRIPTOR_INPUT_ATTACHMENT;
+    *valid = false;
+    return OPENAGC_PSBC_DESCRIPTOR_SAMPLER;
+}
+
 static void parse_attribute(const char *text, OpenAgcPsbcVertexAttribute *attribute)
 {
     char format[32];
@@ -84,11 +113,44 @@ static void parse_attribute(const char *text, OpenAgcPsbcVertexAttribute *attrib
     if (!valid) fail("unsupported vertex attribute format");
 }
 
+static void parse_descriptor_binding(const char *text,
+    OpenAgcPsbcDescriptorBinding *binding)
+{
+    char type[32];
+    bool valid = false;
+    int consumed = 0;
+
+    if (sscanf(text, "%u:%u:%31[^:]:%u%n", &binding->set,
+               &binding->binding, type, &binding->array_size,
+               &consumed) != 4 || text[consumed] != '\0')
+        fail("invalid descriptor binding syntax");
+    binding->type = parse_descriptor_type(type, &valid);
+    if (!valid || binding->array_size == 0u)
+        fail("unsupported descriptor binding");
+}
+
+static uint32_t parse_push_constant_size(const char *text)
+{
+    char *end = NULL;
+    unsigned long value;
+
+    errno = 0;
+    value = strtoul(text, &end, 0);
+    if (errno != 0 || !end || end == text || *end != '\0' || value > 256u ||
+        (value & 3u) != 0u)
+        fail("push constant size must be a 4-byte multiple up to 256");
+    return (uint32_t)value;
+}
+
 static void show_help(void)
 {
     puts("openagc-psbc 0.2.0\n"
          "  -f FILE -o FILE -s STAGE [-e ENTRY] [-Od] [-vv]\n"
          "  [--ngg-front FILE] [--merged-front FILE]\n"
+         "  [--reflection-header FILE]\n"
+         "  [--reflection-symbol IDENT]\n"
+         "  [--descriptor-binding SET:BIND:TYPE:COUNT]\n"
+         "  [--push-constant-size BYTES]\n"
          "  [--pre-vertex FILE | --pre-tess-eval FILE]\n"
          "  [--color-export 32_r|32_gr|fp16_abgr|uint16_abgr|sint16_abgr|32_abgr]\n"
          "  [--wave32] [--vertex-attribute LOC:BIND:OFF:STRIDE:FORMAT]");
@@ -98,6 +160,7 @@ static CliOptions parse_options(int argc, char **argv)
 {
     CliOptions options = {
         .entry_point = "main",
+        .reflection_symbol = "openagc_psbc_reflection",
         .optimize = true,
         .pipeline = {
             .color_attachment_count = 1,
@@ -131,6 +194,19 @@ static CliOptions parse_options(int argc, char **argv)
             options.pipeline.enable_ngg = true;
         } else if (!strcmp(arg, "--merged-front")) {
             options.front_output_path = value;
+        } else if (!strcmp(arg, "--reflection-header")) {
+            options.reflection_header_path = value;
+        } else if (!strcmp(arg, "--reflection-symbol")) {
+            options.reflection_symbol = value;
+        } else if (!strcmp(arg, "--descriptor-binding")) {
+            if (options.pipeline.descriptor_binding_count >=
+                OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS)
+                fail("too many descriptor bindings");
+            parse_descriptor_binding(value, &options.descriptor_bindings[
+                options.pipeline.descriptor_binding_count++]);
+        } else if (!strcmp(arg, "--push-constant-size")) {
+            options.pipeline.push_constant_size =
+                parse_push_constant_size(value);
         } else if (!strcmp(arg, "--tess-control-points")) {
             options.pipeline.tessellation_control_points =
                 (uint32_t)strtoul(value, NULL, 0);
@@ -157,6 +233,7 @@ static CliOptions parse_options(int argc, char **argv)
         }
     }
     options.pipeline.vertex_attributes = options.attributes;
+    options.pipeline.descriptor_bindings = options.descriptor_bindings;
     return options;
 }
 
@@ -183,11 +260,64 @@ static void write_file(const char *path, const OpenAgcPsbcBinary *binary)
     fclose(file);
 }
 
+static bool valid_c_identifier(const char *text)
+{
+    size_t i;
+
+    if (!text || !text[0] ||
+        !((text[0] >= 'a' && text[0] <= 'z') ||
+          (text[0] >= 'A' && text[0] <= 'Z') || text[0] == '_'))
+        return false;
+    for (i = 1u; text[i]; ++i) {
+        if (!((text[i] >= 'a' && text[i] <= 'z') ||
+              (text[i] >= 'A' && text[i] <= 'Z') ||
+              (text[i] >= '0' && text[i] <= '9') || text[i] == '_'))
+            return false;
+    }
+    return true;
+}
+
+static void write_reflection_header(const char *path, const char *symbol,
+                                    const OpenAgcPsbcMetadata *metadata)
+{
+    const uint8_t *bytes = (const uint8_t *)(const void *)metadata;
+    FILE *file = fopen(path, "w");
+
+    if (!file) fail(strerror(errno));
+    if (fprintf(file,
+            "/* Auto-generated by openagc-psbc; do not edit. */\n"
+            "#include <stdint.h>\n\n"
+            "static const uint8_t %s_bytes[%zu] = {\n", symbol,
+            sizeof(*metadata)) < 0)
+        goto failed;
+    for (size_t i = 0; i < sizeof(*metadata); ++i) {
+        if (fprintf(file, "%s0x%02x%s", i % 12u == 0u ? "    " : " ",
+                bytes[i], i + 1u == sizeof(*metadata) ? "" : ",") < 0)
+            goto failed;
+        if (i % 12u == 11u || i + 1u == sizeof(*metadata))
+            if (fputc('\n', file) == EOF)
+                goto failed;
+    }
+    if (fprintf(file,
+            "};\n"
+            "static const uint32_t %s_bytes_size = sizeof(%s_bytes);\n",
+            symbol, symbol) < 0 ||
+        fclose(file) != 0)
+        fail("unable to write reflection header");
+    return;
+
+failed:
+    fclose(file);
+    fail("unable to write reflection header");
+}
+
 int main(int argc, char **argv)
 {
     CliOptions options = parse_options(argc, argv);
     if (!options.input_path || !options.output_path || !options.has_stage)
         fail("input, output, and stage are required");
+    if (!valid_c_identifier(options.reflection_symbol))
+        fail("reflection symbol must be a C identifier");
     size_t spirv_size = 0, pre_spirv_size = 0;
     void *spirv = read_file(options.input_path, &spirv_size);
     void *pre_spirv = options.pre_input_path ?
@@ -215,6 +345,9 @@ int main(int argc, char **argv)
     write_file(options.output_path, &output.shader);
     if (options.front_output_path && output.front_shader.data)
         write_file(options.front_output_path, &output.front_shader);
+    if (options.reflection_header_path)
+        write_reflection_header(options.reflection_header_path,
+            options.reflection_symbol, &output.metadata);
     openagcPsbcFreeOutput(&output);
     return EXIT_SUCCESS;
 }

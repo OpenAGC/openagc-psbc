@@ -62,10 +62,41 @@ record_has_value() {
     -o "$tmpdir/varying.spv" >/dev/null
 "$psbc" -f "$tmpdir/varying.spv" -s vertex \
     -o "$tmpdir/varying_back.sb" --ngg-front "$tmpdir/varying_front.sb" \
+    --reflection-header "$tmpdir/varying_reflection.h" \
+    --reflection-symbol varying_reflection \
     --wave32 \
     --vertex-attribute 0:0:0:20:r32g32_float \
     --vertex-attribute 1:0:8:20:r32g32b32_float \
     -vv >"$tmpdir/verbose.log" 2>&1
+
+if ! grep -q 'varying_reflection_bytes' "$tmpdir/varying_reflection.h" ||
+   ! grep -q 'varying_reflection_bytes_size' "$tmpdir/varying_reflection.h"; then
+    echo "compiler did not emit the reflection byte artifact" >&2
+    exit 1
+fi
+
+"$glslang" -V --target-env vulkan1.2 tests/library_resources.comp \
+    -o "$tmpdir/resources.spv" >/dev/null
+"$psbc" -f "$tmpdir/resources.spv" -s compute \
+    -o "$tmpdir/resources.sb" \
+    --reflection-header "$tmpdir/resources_reflection.h" \
+    --reflection-symbol resources_reflection \
+    --descriptor-binding 1:3:storage-buffer:1 \
+    --push-constant-size 4
+
+if ! grep -q 'resources_reflection_bytes' "$tmpdir/resources_reflection.h" ||
+   ! grep -q 'resources_reflection_bytes_size' \
+       "$tmpdir/resources_reflection.h"; then
+    echo "compiler did not emit the resource reflection byte artifact" >&2
+    exit 1
+fi
+
+if "$psbc" -f "$tmpdir/resources.spv" -s compute \
+    -o "$tmpdir/invalid_resources.sb" --push-constant-size 6 \
+    >/dev/null 2>&1; then
+    echo "compiler accepted a non-word-aligned push-constant size" >&2
+    exit 1
+fi
 
 if ! grep -Eq 'target=32, enabled_channels=7' "$tmpdir/verbose.log"; then
     echo "missing vec3 parameter export 0 (expected target=32, enabled_channels=7)" >&2

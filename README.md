@@ -37,6 +37,22 @@ Every emitted code body starts at a 256-byte record offset, matching
 `SPI_SHADER_PGM_LO` address units and the native runtime's GPU-program
 alignment requirement.
 
+The CLI's `--reflection-header <path>` option emits the matching serialized
+`AgcShaderReflection` as a C byte artifact. Use `--reflection-symbol <ident>`
+to select its C name (the default is `openagc_psbc_reflection`). Applications
+copy those bytes into the runtime struct; they do not reconstruct compiler
+metadata from register records or shader convention. The artifact is
+pointer-free and therefore safe to embed alongside its `.sb` shader file.
+
+For shader resources, pass the declared pipeline layout to the file compiler:
+`--descriptor-binding SET:BIND:TYPE:COUNT` (where `TYPE` is one of
+`sampler`, `combined-image-sampler`, `sampled-image`, `storage-image`,
+`uniform-texel-buffer`, `storage-texel-buffer`, `uniform-buffer`,
+`storage-buffer`, or `input-attachment`) and
+`--push-constant-size BYTES`. The latter accepts a 4-byte multiple up to 256.
+Those declared inputs are reflected into the sidecar and must stay consistent
+with the SPIR-V interface.
+
 Reflection must describe every compiler-derived requirement needed for safe
 pipeline creation, including:
 
