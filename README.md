@@ -308,7 +308,8 @@ default on gfx1013 and emit their corresponding hardware state. Geometry/NGG
 remains Wave64 unless `--wave32` is requested.
 
 Fragment color exports default to `fp16_abgr`. Repeat `--color-export` in
-attachment order when the render-target contract requires another encoding.
+attachment order when the render-target contract requires another encoding;
+the number of options establishes the active color-attachment count.
 Valid values are `32_r`, `32_gr`, `fp16_abgr`, `uint16_abgr`, `sint16_abgr`,
 and `32_abgr`. Custom export selection cannot be combined with dual-source
 blending. The explicit UINT16/SINT16 forms disable Mesa's 8-bit integer clamp;

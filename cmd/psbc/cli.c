@@ -232,6 +232,8 @@ static CliOptions parse_options(int argc, char **argv)
             fail("unknown option");
         }
     }
+    if (options.color_export_count != 0u)
+        options.pipeline.color_attachment_count = options.color_export_count;
     options.pipeline.vertex_attributes = options.attributes;
     options.pipeline.descriptor_bindings = options.descriptor_bindings;
     return options;

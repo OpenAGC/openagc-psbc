@@ -1525,6 +1525,29 @@ static AgcShaderComponentClass reflection_component_class(
 	return AGC_SHADER_COMPONENT_FLOAT_OR_NORMALIZED;
 }
 
+static uint32_t reflection_descriptor_access(const nir_shader *nir,
+    const OpenAgcPsbcDescriptorBinding *binding)
+{
+    uint32_t access = 0u;
+
+    if (binding->type != OPENAGC_PSBC_DESCRIPTOR_STORAGE_IMAGE &&
+        binding->type != OPENAGC_PSBC_DESCRIPTOR_STORAGE_TEXEL_BUFFER &&
+        binding->type != OPENAGC_PSBC_DESCRIPTOR_STORAGE_BUFFER)
+        return AGC_SHADER_DESCRIPTOR_ACCESS_READ_BIT;
+    nir_foreach_variable_with_modes(variable, nir,
+            nir_var_uniform | nir_var_mem_ssbo | nir_var_image) {
+        if (variable->data.descriptor_set != binding->set ||
+            variable->data.binding != binding->binding)
+            continue;
+        if ((variable->data.access & ACCESS_NON_READABLE) == 0u)
+            access |= AGC_SHADER_DESCRIPTOR_ACCESS_READ_BIT;
+        if ((variable->data.access & ACCESS_NON_WRITEABLE) == 0u)
+            access |= AGC_SHADER_DESCRIPTOR_ACCESS_WRITE_BIT;
+    }
+    return access != 0u ? access : AGC_SHADER_DESCRIPTOR_ACCESS_READ_BIT |
+        AGC_SHADER_DESCRIPTOR_ACCESS_WRITE_BIT;
+}
+
 static void fill_output_metadata(
     const OpenAgcPsbcPipelineContext* pipeline,
     const PsbcLayoutStorage* layout_storage,
@@ -1707,7 +1730,8 @@ static void fill_output_metadata(
 			dest->set = source->set;
 			dest->binding = source->binding;
 			dest->type = source->type;
-			dest->array_size = source->array_size;
+			dest->array_size = source->array_size |
+				reflection_descriptor_access(nir, source);
 			dest->byte_offset = binding->offset;
 			dest->byte_stride = binding->size;
 		}

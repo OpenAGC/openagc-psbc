@@ -221,7 +221,19 @@ if ! record_has_bit "$tmpdir/texture.sb" 438 32768; then
     exit 1
 fi
 
+"$glslang" -V --target-env vulkan1.2 tests/mrt.frag \
+    -o "$tmpdir/mrt.spv" >/dev/null
+"$psbc" -f "$tmpdir/mrt.spv" -s fragment -o "$tmpdir/mrt.sb" \
+    --color-export fp16_abgr --color-export fp16_abgr
+
+# SPI_SHADER_COL_FORMAT (0x1c5) packs FP16_ABGR for MRT0 and MRT1 as 0x44.
+if ! record_has_pair "$tmpdir/mrt.sb" 453 68; then
+    echo "repeated color exports did not produce an MRT0/MRT1 epilogue" >&2
+    exit 1
+fi
+
 echo "vertex fetch and varying parameter export: PASS"
 echo "texture descriptor binding and image sampling: PASS"
 echo "gfx1013 NGG and fragment Wave32 metadata: PASS"
+echo "MRT color-export CLI mapping: PASS"
 echo "separate gfx1013 VS+GS NGG metadata: PASS"
