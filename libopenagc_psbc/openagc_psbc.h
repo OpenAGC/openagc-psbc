@@ -12,7 +12,11 @@
 extern "C" {
 #endif
 
-#define OPENAGC_PSBC_API_VERSION AGC_SHADER_COMPILER_API_VERSION
+/* The library-call ABI is versioned independently from emitted reflection.
+ * API 16 appended alpha_to_one to OpenAgcPsbcPipelineContext. API 17 marks
+ * alpha-to-one in compiler reflection and omits unused pipeline-layout
+ * descriptors from each stage's reflected resource contract. */
+#define OPENAGC_PSBC_API_VERSION 18u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_SETS 8u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS \
     AGC_SHADER_MAX_DESCRIPTOR_BINDINGS
@@ -128,6 +132,8 @@ typedef struct OpenAgcPsbcPipelineContext {
     bool enable_ngg;
     bool wave32;
     bool robust_buffer_access;
+    /* Forces every fragment color export alpha component to 1.0. */
+    bool alpha_to_one;
 } OpenAgcPsbcPipelineContext;
 
 typedef struct OpenAgcPsbcCompileInfo {
@@ -208,6 +214,7 @@ typedef struct OpenAgcPsbcOutput {
 OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
     const OpenAgcPsbcCompileInfo *compile_info,
     OpenAgcPsbcOutput *output);
+uint32_t PS5_SYSV_ABI openagcPsbcGetApiVersion(void);
 void PS5_SYSV_ABI openagcPsbcFreeOutput(OpenAgcPsbcOutput *output);
 const char *PS5_SYSV_ABI openagcPsbcResultString(OpenAgcPsbcResult result);
 

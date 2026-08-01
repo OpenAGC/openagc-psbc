@@ -23,6 +23,7 @@
 
 #include "aco_interface.h"
 #include "ac_gpu_info.h"
+#include "ac_nir.h"
 #include "ac_shader_util.h"
 #include "ac_binary.h"
 #include "amd_family.h"
@@ -77,7 +78,7 @@ desc_type_size(VkDescriptorType type)
  * Because radv_descriptor_set_layout has a flexible array member (binding[0]),
  * we allocate extra space for the bindings inline.
  */
-#define MAX_BINDINGS_PER_SET 64
+#define MAX_BINDINGS_PER_SET 256
 typedef struct {
    struct radv_descriptor_set_layout base;
    struct radv_descriptor_set_binding_layout bindings[MAX_BINDINGS_PER_SET];
@@ -127,6 +128,10 @@ build_shader_layout_from_nir(nir_shader *nir, struct radv_shader_layout *layout,
             &pipeline->descriptor_bindings[i];
          if (source->set >= MAX_SETS || source->binding >= MAX_BINDINGS_PER_SET ||
              !source->array_size) {
+            fprintf(stderr,
+                    "[psbc] invalid pipeline binding set=%u binding=%u "
+                    "array=%u\n", source->set, source->binding,
+                    source->array_size);
             valid = false;
             continue;
          }
@@ -156,7 +161,12 @@ build_shader_layout_from_nir(nir_shader *nir, struct radv_shader_layout *layout,
 
    /* Helper to ensure a set layout exists */
 #define ENSURE_SET(ds) do { \
-      if (desc_set >= MAX_SETS) continue; \
+      if (desc_set >= MAX_SETS) { \
+         fprintf(stderr, "[psbc] NIR descriptor set out of range: %u\n", \
+                 desc_set); \
+         valid = false; \
+         continue; \
+      } \
       if (!layout->set[desc_set].layout) { \
          layout->set[desc_set].layout = &storage->sets[desc_set].base; \
          storage->sets[desc_set].base.binding_count = MAX_BINDINGS_PER_SET; \
@@ -167,10 +177,23 @@ build_shader_layout_from_nir(nir_shader *nir, struct radv_shader_layout *layout,
 
    /* Helper to set up a binding if not already set */
 #define SET_BINDING(ds, bn, vtype, vsize) do { \
-      if (binding >= MAX_BINDINGS_PER_SET) continue; \
+      if (binding >= MAX_BINDINGS_PER_SET) { \
+         fprintf(stderr, \
+                 "[psbc] NIR descriptor binding out of range: " \
+                 "set=%u binding=%u\n", desc_set, binding); \
+         valid = false; \
+         continue; \
+      } \
       struct radv_descriptor_set_binding_layout *bl = \
          &storage->sets[desc_set].bindings[binding]; \
-      if (explicit_layout && bl->array_size == 0) { valid = false; continue; } \
+      if (explicit_layout && bl->array_size == 0) { \
+         fprintf(stderr, \
+                 "[psbc] NIR descriptor missing from pipeline layout: " \
+                 "set=%u binding=%u type=%u\n", desc_set, binding, \
+                 (unsigned)(vtype)); \
+         valid = false; \
+         continue; \
+      } \
       if (bl->array_size == 0) { \
          bl->type = vtype; \
          bl->size = vsize; \
@@ -1564,7 +1587,7 @@ static void fill_output_metadata(
 	metadata->version = AGC_SHADER_REFLECTION_VERSION;
 	metadata->stage = reflection_stage(nir->info.stage);
 	metadata->front_stage = kAgcShaderStageCount;
-	metadata->compiler_api_version = OPENAGC_PSBC_API_VERSION;
+	metadata->compiler_api_version = AGC_SHADER_COMPILER_API_VERSION;
 	metadata->wave_size = info->wave_size;
 	metadata->hash_algorithm = AGC_SHADER_HASH_FNV1A64;
 	const uint64_t user_varying_mask =
@@ -1596,8 +1619,12 @@ static void fill_output_metadata(
 		metadata->flags |= AGC_SHADER_REFLECTION_NGG_BIT;
 	if (front_info)
 		metadata->flags |= AGC_SHADER_REFLECTION_FUSED_STAGE_BIT;
-	if (pipeline && pipeline->dual_source_blend)
+	if (pipeline && pipeline->dual_source_blend &&
+	    nir->info.stage == MESA_SHADER_FRAGMENT)
 		metadata->flags |= AGC_SHADER_REFLECTION_DUAL_SOURCE_EXPORT_BIT;
+	if (pipeline && pipeline->alpha_to_one &&
+	    nir->info.stage == MESA_SHADER_FRAGMENT)
+		metadata->flags |= AGC_SHADER_REFLECTION_ALPHA_TO_ONE_BIT;
 	metadata->push_constant_size = info->push_constant_size;
 	metadata->inline_push_constant_mask = info->inline_push_constant_mask;
 	if (metadata->push_constant_size != 0u) {
@@ -1622,7 +1649,10 @@ static void fill_output_metadata(
 			metadata->flags |= AGC_SHADER_REFLECTION_WRITES_DEPTH_BIT;
 		if (info->ps.writes_stencil)
 			metadata->flags |= AGC_SHADER_REFLECTION_WRITES_STENCIL_BIT;
-		if (info->ps.uses_sample_shading)
+		/* Pipeline-forced sample shading is just as real as a shader that
+		 * reads a sample builtin. Reflection must describe the compiled
+		 * iteration rate so the runtime can validate the pipeline contract. */
+		if (metadata->pixel_shader_sample_count > 1u)
 			metadata->flags |= AGC_SHADER_REFLECTION_USES_SAMPLE_SHADING_BIT;
 		for (uint32_t i = 0; i < AGC_SHADER_MAX_COLOR_EXPORTS; ++i) {
 			const uint32_t write_mask =
@@ -1751,16 +1781,39 @@ static void fill_output_metadata(
 	}
 	struct radv_userdata_info location =
 		args->user_sgprs_locs.shader_data[AC_UD_PUSH_CONSTANTS];
-	if (location.sgpr_idx >= 0)
+	if (location.sgpr_idx >= 0 && metadata->push_constant_size != 0u)
 		add_user_sgpr(metadata, OPENAGC_PSBC_USER_SGPR_PUSH_CONSTANT_POINTER,
 		              0, user_data_base + (uint32_t)location.sgpr_idx,
 		              location.num_sgprs);
 	location = args->user_sgprs_locs.shader_data[AC_UD_INDIRECT_DESCRIPTORS];
-	if (location.sgpr_idx >= 0)
+	if (location.sgpr_idx >= 0 &&
+	    metadata->descriptor_mapping_count != 0u)
 		add_user_sgpr(metadata,
 		              OPENAGC_PSBC_USER_SGPR_INDIRECT_DESCRIPTOR_SETS, 0,
 		              user_data_base + (uint32_t)location.sgpr_idx,
 		              location.num_sgprs);
+	else {
+		uint32_t direct_set_mask = 0u;
+		uint32_t write_index = 0u;
+		for (uint32_t set = 0u; set < MAX_SETS; ++set) {
+			const struct radv_userdata_info set_location =
+				args->user_sgprs_locs.descriptor_sets[set];
+			if ((args->user_sgprs_locs.descriptor_sets_enabled &
+			     (1u << set)) != 0u && set_location.sgpr_idx >= 0)
+				direct_set_mask |= 1u << set;
+		}
+		for (uint32_t read_index = 0u;
+		     read_index < metadata->descriptor_mapping_count; ++read_index) {
+			if ((direct_set_mask & (1u <<
+			     metadata->descriptor_mappings[read_index].set)) == 0u)
+				continue;
+			if (write_index != read_index)
+				metadata->descriptor_mappings[write_index] =
+					metadata->descriptor_mappings[read_index];
+			++write_index;
+		}
+		metadata->descriptor_mapping_count = write_index;
+	}
 	location = args->user_sgprs_locs.shader_data[AC_UD_INLINE_PUSH_CONSTANTS];
 	if (location.sgpr_idx >= 0) {
 		uint32_t dense_index = 0;
@@ -2134,6 +2187,33 @@ static OpenAgcPsbcResult compile_shader_internal(
 		(void)nir_opt_dce(interface_nir);
 	}
 
+	/* Match RADV's final pre-info lowering order. Indirect function-local
+	 * derefs cannot be promoted by nir_lower_vars_to_ssa until they have
+	 * been lowered to the target memory form; leaving them here makes ACO
+	 * encounter load/store_deref intrinsics that are not legal input. */
+	bool indirect_derefs_lowered = false;
+	NIR_PASS(indirect_derefs_lowered, nir,
+	         ac_nir_lower_indirect_derefs);
+	NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+	if (indirect_derefs_lowered && opts.optimise)
+		radv_optimize_nir(nir, false);
+	if (pre_nir) {
+		indirect_derefs_lowered = false;
+		NIR_PASS(indirect_derefs_lowered, pre_nir,
+		         ac_nir_lower_indirect_derefs);
+		NIR_PASS(_, pre_nir, nir_lower_vars_to_ssa);
+		if (indirect_derefs_lowered && opts.optimise)
+			radv_optimize_nir(pre_nir, false);
+	}
+	if (interface_nir) {
+		indirect_derefs_lowered = false;
+		NIR_PASS(indirect_derefs_lowered, interface_nir,
+		         ac_nir_lower_indirect_derefs);
+		NIR_PASS(_, interface_nir, nir_lower_vars_to_ssa);
+		if (indirect_derefs_lowered && opts.optimise)
+			radv_optimize_nir(interface_nir, false);
+	}
+
 	if (opts.verbose) {
 		puts("=======================");
 		puts("AFTER NIR OPTIMISATIONS");
@@ -2201,9 +2281,11 @@ static OpenAgcPsbcResult compile_shader_internal(
 
 	fprintf(stderr, "[psbc] build shader layout\n");
 	/* Build descriptor layout from NIR reflection into stage.layout */
-	PsbcLayoutStorage layout_storage;
-	PsbcLayoutStorage pre_layout_storage;
-	PsbcLayoutStorage interface_layout_storage;
+	PsbcLayoutStorage *layout_storage = rzalloc(nir, PsbcLayoutStorage);
+	PsbcLayoutStorage *pre_layout_storage = pre_nir ?
+		rzalloc(nir, PsbcLayoutStorage) : NULL;
+	PsbcLayoutStorage *interface_layout_storage = interface_nir ?
+		rzalloc(nir, PsbcLayoutStorage) : NULL;
 	const OpenAgcPsbcPipelineContext* pipeline =
 		opts.api_info ? opts.api_info->pipeline : NULL;
 	if (pipeline && pipeline->robust_buffer_access) {
@@ -2213,13 +2295,15 @@ static OpenAgcPsbcResult compile_shader_internal(
 		interface_stage.key.vertex_robustness1 =
 			interface_stage.stage == MESA_SHADER_VERTEX;
 	}
-	if (!build_shader_layout_from_nir(
-	        nir, &stage.layout, pipeline, &layout_storage) ||
+	if (!layout_storage || (pre_nir && !pre_layout_storage) ||
+	    (interface_nir && !interface_layout_storage) ||
+	    !build_shader_layout_from_nir(
+	        nir, &stage.layout, pipeline, layout_storage) ||
 	    (pre_nir && !build_shader_layout_from_nir(
-	        pre_nir, &pre_stage.layout, pipeline, &pre_layout_storage)) ||
+	        pre_nir, &pre_stage.layout, pipeline, pre_layout_storage)) ||
 	    (interface_nir && !build_shader_layout_from_nir(
 	        interface_nir, &interface_stage.layout, pipeline,
-	        &interface_layout_storage))) {
+	        interface_layout_storage))) {
 		ralloc_free(interface_nir);
 		ralloc_free(pre_nir);
 		ralloc_free(nir);
@@ -2283,6 +2367,8 @@ static OpenAgcPsbcResult compile_shader_internal(
 			(gfx_state.ps.epilog.colors_needed & 0xfu) << 4u;
 	}
 	gfx_state.ps.epilog.color_is_int8 = 0xff;
+	gfx_state.ps.epilog.alpha_to_one =
+		pipeline && pipeline->alpha_to_one;
 	for (uint32_t i = 0; i < color_attachment_count; ++i) {
 		const uint32_t color_export = pipeline ?
 			pipeline->color_export_formats[i] :
@@ -2528,7 +2614,7 @@ static OpenAgcPsbcResult compile_shader_internal(
 	    .ngg = opts.ngg,
 	};
 	buildshaderbinary(&buildctx, code, code_dw, front_code, front_code_dw);
-	fill_output_metadata(pipeline, &layout_storage, &binary->info,
+	fill_output_metadata(pipeline, layout_storage, &binary->info,
 	                     front_binary ? &front_binary->info : NULL,
 	                     &binary->config, &stage.args, nir, pre_nir, &opts,
 	                     output,
@@ -2768,6 +2854,11 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 	current_error_trap = NULL;
 	pthread_mutex_unlock(&compiler_mutex);
 	return result;
+}
+
+uint32_t PS5_SYSV_ABI openagcPsbcGetApiVersion(void)
+{
+	return OPENAGC_PSBC_API_VERSION;
 }
 
 void PS5_SYSV_ABI openagcPsbcFreeOutput(OpenAgcPsbcOutput* output)

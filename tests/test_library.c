@@ -39,7 +39,8 @@ static void validate_record(const OpenAgcPsbcOutput *output)
     assert(output->metadata.code_size == output->shader.size - record->code);
     assert(output->metadata.struct_size == sizeof(output->metadata));
     assert(output->metadata.version == AGC_SHADER_REFLECTION_VERSION);
-    assert(output->metadata.compiler_api_version == OPENAGC_PSBC_API_VERSION);
+    assert(output->metadata.compiler_api_version ==
+           AGC_SHADER_COMPILER_API_VERSION);
     assert(output->metadata.shader_record_version == record->version);
     assert(output->metadata.stage < kAgcShaderStageCount);
     assert(output->metadata.wave_size == 32 ||
@@ -85,6 +86,7 @@ static void test_vertex(const uint32_t *spirv, size_t size)
     };
     OpenAgcPsbcOutput output = {0};
     OpenAgcPsbcOutput robust_output = {0};
+    assert(openagcPsbcGetApiVersion() == OPENAGC_PSBC_API_VERSION);
     assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
     validate_record(&output);
     assert(output.metadata.vertex_descriptors_per_attribute == 0);
@@ -146,7 +148,9 @@ static void test_specialization(const uint32_t *spirv, size_t size)
     openagcPsbcFreeOutput(&outputs[1]);
 }
 
-static void test_dual_source_blend(const uint32_t *spirv, size_t size)
+static void test_dual_source_blend(const uint32_t *spirv, size_t size,
+                                   const uint32_t *vertex_spirv,
+                                   size_t vertex_size)
 {
     const OpenAgcPsbcPipelineContext pipeline = {
         .color_attachment_count = 1,
@@ -183,6 +187,22 @@ static void test_dual_source_blend(const uint32_t *spirv, size_t size)
     }
     assert(found_dual_export);
     assert(found_dual_format);
+    openagcPsbcFreeOutput(&output);
+
+    const OpenAgcPsbcCompileInfo vertex_info = {
+        .api_version = OPENAGC_PSBC_API_VERSION,
+        .stage = OPENAGC_PSBC_STAGE_VERTEX,
+        .spirv = vertex_spirv,
+        .spirv_size = vertex_size,
+        .entry_point = "main",
+        .pipeline = &pipeline,
+        .optimize = true,
+    };
+    assert(openagcPsbcCompile(&vertex_info, &output) ==
+           OPENAGC_PSBC_SUCCESS);
+    validate_record(&output);
+    assert((output.metadata.flags &
+            AGC_SHADER_REFLECTION_DUAL_SOURCE_EXPORT_BIT) == 0u);
     openagcPsbcFreeOutput(&output);
 }
 
@@ -229,7 +249,9 @@ static void test_integer_color_export(const uint32_t *spirv, size_t size)
     assert(!output.shader.data);
 }
 
-static void test_sample_shading(const uint32_t *spirv, size_t size)
+static void test_sample_shading(const uint32_t *spirv, size_t size,
+                                const uint32_t *ordinary_spirv,
+                                size_t ordinary_size)
 {
     OpenAgcPsbcPipelineContext pipeline = {
         .color_attachment_count = 1,
@@ -249,6 +271,20 @@ static void test_sample_shading(const uint32_t *spirv, size_t size)
     assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
     validate_record(&output);
     assert(output.metadata.pixel_shader_sample_count == 4);
+    assert(output.metadata.flags &
+           AGC_SHADER_REFLECTION_USES_SAMPLE_SHADING_BIT);
+    openagcPsbcFreeOutput(&output);
+
+    pipeline.pixel_shader_sample_count = 2;
+    OpenAgcPsbcCompileInfo ordinary_info = info;
+    ordinary_info.spirv = ordinary_spirv;
+    ordinary_info.spirv_size = ordinary_size;
+    assert(openagcPsbcCompile(&ordinary_info, &output) ==
+           OPENAGC_PSBC_SUCCESS);
+    validate_record(&output);
+    assert(output.metadata.pixel_shader_sample_count == 2);
+    assert(output.metadata.flags &
+           AGC_SHADER_REFLECTION_USES_SAMPLE_SHADING_BIT);
     openagcPsbcFreeOutput(&output);
 
     pipeline.rasterization_samples = 1;
@@ -257,17 +293,63 @@ static void test_sample_shading(const uint32_t *spirv, size_t size)
            OPENAGC_PSBC_ERROR_INVALID_ARGUMENT);
 }
 
+static void test_alpha_to_one(const uint32_t *spirv, size_t size)
+{
+    OpenAgcPsbcPipelineContext pipeline = {
+        .color_attachment_count = 1,
+    };
+    const OpenAgcPsbcCompileInfo info = {
+        .api_version = OPENAGC_PSBC_API_VERSION,
+        .stage = OPENAGC_PSBC_STAGE_FRAGMENT,
+        .spirv = spirv,
+        .spirv_size = size,
+        .entry_point = "main",
+        .pipeline = &pipeline,
+        .optimize = true,
+    };
+    OpenAgcPsbcOutput ordinary = {0};
+    OpenAgcPsbcOutput forced = {0};
+    assert(openagcPsbcCompile(&info, &ordinary) == OPENAGC_PSBC_SUCCESS);
+    pipeline.alpha_to_one = true;
+    assert(openagcPsbcCompile(&info, &forced) == OPENAGC_PSBC_SUCCESS);
+    validate_record(&ordinary);
+    validate_record(&forced);
+    assert((ordinary.metadata.flags &
+            AGC_SHADER_REFLECTION_ALPHA_TO_ONE_BIT) == 0u);
+    assert((forced.metadata.flags &
+            AGC_SHADER_REFLECTION_ALPHA_TO_ONE_BIT) != 0u);
+    assert(ordinary.shader.size != forced.shader.size ||
+           memcmp(ordinary.shader.data, forced.shader.data,
+                  ordinary.shader.size) != 0);
+    openagcPsbcFreeOutput(&ordinary);
+    openagcPsbcFreeOutput(&forced);
+}
+
 static void test_resources(const uint32_t *spirv, size_t size)
 {
-    const OpenAgcPsbcDescriptorBinding binding = {
-        .set = 1,
-        .binding = 3,
-        .type = OPENAGC_PSBC_DESCRIPTOR_STORAGE_BUFFER,
-        .array_size = 1,
+    const OpenAgcPsbcDescriptorBinding bindings[] = {
+        {
+            .set = 1,
+            .binding = 3,
+            .type = OPENAGC_PSBC_DESCRIPTOR_STORAGE_BUFFER,
+            .array_size = 1,
+        },
+        {
+            .set = 2,
+            .binding = 0,
+            .type = OPENAGC_PSBC_DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
+            .array_size = 1,
+        },
+        {
+            .set = 2,
+            .binding = 128,
+            .type = OPENAGC_PSBC_DESCRIPTOR_SAMPLER,
+            .array_size = 1,
+        },
     };
     const OpenAgcPsbcPipelineContext pipeline = {
-        .descriptor_bindings = &binding,
-        .descriptor_binding_count = 1,
+        .descriptor_bindings = bindings,
+        .descriptor_binding_count = 3,
         .push_constant_size = 4,
     };
     const OpenAgcPsbcCompileInfo info = {
@@ -449,6 +531,15 @@ static void test_pre_stage_specialization(const uint32_t *vertex,
         assert(outputs[i].metadata.geometry_vertices_in == 3);
         assert(outputs[i].metadata.geometry_vertices_out == 3);
         assert(outputs[i].metadata.geometry_invocations == 1);
+        assert(outputs[i].metadata.push_constant_size == 0u);
+        assert(outputs[i].metadata.descriptor_mapping_count == 0u);
+        for (uint32_t user = 0u;
+             user < outputs[i].metadata.user_sgpr_count; ++user) {
+            assert(outputs[i].metadata.user_sgprs[user].kind !=
+                   OPENAGC_PSBC_USER_SGPR_PUSH_CONSTANT_POINTER);
+            assert(outputs[i].metadata.user_sgprs[user].kind !=
+                   OPENAGC_PSBC_USER_SGPR_INDIRECT_DESCRIPTOR_SETS);
+        }
     }
     assert(outputs[0].front_shader.size != outputs[1].front_shader.size ||
            memcmp(outputs[0].front_shader.data, outputs[1].front_shader.data,
@@ -687,9 +778,12 @@ int main(int argc, char **argv)
         vertex, vertex_size, linked_control, linked_control_size,
         linked_evaluation, linked_evaluation_size);
     test_draw_parameters(draw_parameters, draw_parameters_size);
-    test_dual_source_blend(dual_source, dual_source_size);
+    test_dual_source_blend(dual_source, dual_source_size,
+                           vertex, vertex_size);
     test_integer_color_export(fragment, fragment_size);
-    test_sample_shading(sample_shading, sample_shading_size);
+    test_sample_shading(sample_shading, sample_shading_size,
+                        fragment, fragment_size);
+    test_alpha_to_one(sample_shading, sample_shading_size);
     free(sample_shading);
     free(dual_source);
     free(draw_parameters);

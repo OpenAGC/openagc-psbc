@@ -53,6 +53,13 @@ For shader resources, pass the declared pipeline layout to the file compiler:
 Those declared inputs are reflected into the sidecar and must stay consistent
 with the SPIR-V interface.
 
+API 18 filters reflection at descriptor-set granularity using the compiler's
+actual user-SGPR layout: sets without a direct or indirect stage address are
+omitted, while every declared binding in an addressable set is retained. It
+also marks fragment binaries compiled with the alpha-to-one epilog so the
+native pipeline can reject state/shader mismatches, and omits push-constant
+and indirect-descriptor user SGPRs when the reflected interface uses neither.
+
 Reflection must describe every compiler-derived requirement needed for safe
 pipeline creation, including:
 
@@ -159,6 +166,10 @@ reports the effective pixel-shader iteration count in output metadata. A
 shader that uses a sample-qualified input or sample builtin requires one
 iteration per rasterization sample even when the requested count is one;
 explicit sample shading may request 2 or 4 iterations for a 4x target.
+The sample-shading reflection flag describes that effective compiled rate,
+including pipeline-forced partial sample shading when the shader does not read
+a sample builtin, so consumers can validate the pipeline without rejecting a
+valid compiler-selected iteration count.
 Invalid or unsupported sample-count combinations fail before compilation.
 
 API version 11 adds `robust_buffer_access` pipeline context. Vertex stages use
@@ -229,6 +240,8 @@ For PS5 fragment pipelines, `dual_source_blend` preserves the native gfx1013
 MRT0/MRT1 export path, maps the source-index-1 output to the second export, uses
 full 32-bit ABGR exports for unambiguous component pairing, and sets the Oberon
 DB dual-export state. GFX11 paired-lane export swizzling is not used on PS5.
+The dual-source reflection flag belongs only to the compiled fragment stage;
+pre-raster stages compiled with the same pipeline context must not inherit it.
 
 ```c
 OpenAgcPsbcPipelineContext pipeline = {

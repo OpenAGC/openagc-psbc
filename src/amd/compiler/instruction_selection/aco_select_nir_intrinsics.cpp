@@ -5111,6 +5111,8 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
       break;
    }
    default:
+      fprintf(stderr, "ACO ERROR: unimplemented NIR intrinsic %s\n",
+              nir_intrinsic_infos[instr->intrinsic].name);
       isel_err(&instr->instr, "Unimplemented intrinsic instr");
       abort();
 
