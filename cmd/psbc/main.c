@@ -1861,6 +1861,13 @@ static void fill_output_metadata(
 			add_user_sgpr(metadata, OPENAGC_PSBC_USER_SGPR_START_INSTANCE,
 			              0, register_offset, 1);
 	}
+	location = args->user_sgprs_locs.shader_data[AC_UD_VIEW_INDEX];
+	if (location.sgpr_idx >= 0 &&
+	    (info->uses_view_index ||
+	     (front_info && front_info->uses_view_index)))
+		add_user_sgpr(metadata, OPENAGC_PSBC_USER_SGPR_VIEW_INDEX, 0,
+		              user_data_base + (uint32_t)location.sgpr_idx,
+		              location.num_sgprs);
 	for (uint32_t i = 0; i < metadata->user_sgpr_count; ++i) {
 		switch (metadata->user_sgprs[i].kind) {
 		case OPENAGC_PSBC_USER_SGPR_BASE_VERTEX:
@@ -1874,6 +1881,10 @@ static void fill_output_metadata(
 		case OPENAGC_PSBC_USER_SGPR_DRAW_INDEX:
 			metadata->system_sgpr_mask |=
 				AGC_SHADER_SYSTEM_SGPR_DRAW_INDEX_BIT;
+			break;
+		case OPENAGC_PSBC_USER_SGPR_VIEW_INDEX:
+			metadata->system_sgpr_mask |=
+				AGC_SHADER_SYSTEM_SGPR_VIEW_INDEX_BIT;
 			break;
 		default:
 			break;
@@ -1983,7 +1994,9 @@ static OpenAgcPsbcResult compile_shader_internal(
 	/* The pipeline context selects one fixed gfx1013 subgroup width.  The
 	 * required-size stage key below is the authoritative constraint; these
 	 * limits keep the API-visible NIR subgroup contract consistent with it. */
-	const uint32_t subgroup_size = opts.wave32 ? 32u : 64u;
+	const bool stage_wave32 = opts.wave32 ||
+		opts.stage == MESA_SHADER_FRAGMENT || opts.stage == MESA_SHADER_COMPUTE;
+	const uint32_t subgroup_size = stage_wave32 ? 32u : 64u;
 	compiler_info.subgroup_size = subgroup_size;
 	compiler_info.min_subgroup_size = subgroup_size;
 	compiler_info.max_subgroup_size = subgroup_size;
@@ -2055,7 +2068,7 @@ static OpenAgcPsbcResult compile_shader_internal(
 	stage.entrypoint = opts.entrypoint;
 	stage.spec_info = specialization_info.mapEntryCount ? &specialization_info : NULL;
 	stage.key.optimisations_disabled = !opts.optimise;
-	stage.key.subgroup_required_size = opts.wave32 ?
+	stage.key.subgroup_required_size = stage_wave32 ?
 		RADV_REQUIRED_WAVE32 : RADV_REQUIRED_WAVE64;
 	VkSpecializationMapEntry pre_specialization_entries[
 		OPENAGC_PSBC_MAX_SPECIALIZATION_CONSTANTS];
@@ -2084,7 +2097,9 @@ static OpenAgcPsbcResult compile_shader_internal(
 	pre_stage.spec_info = pre_specialization_info.mapEntryCount ?
 		&pre_specialization_info : NULL;
 	pre_stage.key.optimisations_disabled = !opts.optimise;
-	pre_stage.key.subgroup_required_size = opts.wave32 ?
+	pre_stage.key.subgroup_required_size =
+		(opts.wave32 || pre_stage.stage == MESA_SHADER_FRAGMENT ||
+		 pre_stage.stage == MESA_SHADER_COMPUTE) ?
 		RADV_REQUIRED_WAVE32 : RADV_REQUIRED_WAVE64;
 	VkSpecializationMapEntry interface_specialization_entries[
 		OPENAGC_PSBC_MAX_SPECIALIZATION_CONSTANTS];
@@ -2121,12 +2136,16 @@ static OpenAgcPsbcResult compile_shader_internal(
 	interface_stage.spec_info = interface_specialization_info.mapEntryCount ?
 		&interface_specialization_info : NULL;
 	interface_stage.key.optimisations_disabled = !opts.optimise;
-	interface_stage.key.subgroup_required_size = opts.wave32 ?
+	interface_stage.key.subgroup_required_size =
+		(opts.wave32 || interface_stage.stage == MESA_SHADER_FRAGMENT ||
+		 interface_stage.stage == MESA_SHADER_COMPUTE) ?
 		RADV_REQUIRED_WAVE32 : RADV_REQUIRED_WAVE64;
 
 	/* SPIR-V to NIR */
+	const bool multiview = opts.api_info && opts.api_info->pipeline &&
+		opts.api_info->pipeline->multiview;
 	const struct radv_spirv_to_nir_options spirv_options = {
-	    .lower_view_index_to_zero = true,
+	    .lower_view_index_to_zero = !multiview,
 	    .lower_view_index_to_device_index = false,
 	};
 
@@ -2139,6 +2158,12 @@ static OpenAgcPsbcResult compile_shader_internal(
 	if (!nir) {
 		compiler_fatal(OPENAGC_PSBC_ERROR_NIR,
 		               "SPIRV to NIR compilation failed");
+	}
+	if (multiview) {
+		if (nir->info.stage == MESA_SHADER_VERTEX)
+			NIR_PASS(_, nir, radv_nir_export_multiview);
+		else if (nir->info.stage == MESA_SHADER_FRAGMENT)
+			NIR_PASS(_, nir, radv_nir_lower_view_index);
 	}
 	AgcShaderComponentClass
 		color_component_classes[AGC_SHADER_MAX_COLOR_EXPORTS] = {0};
@@ -2194,6 +2219,13 @@ static OpenAgcPsbcResult compile_shader_internal(
 	fprintf(stderr, "[psbc] gather info + lower io\n");
 	/* Gather info again — outputs_read can be out-of-date */
 	nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+	/* radv_nir_lower_view_index maps fragment ViewIndex reads onto the
+	 * hardware Layer value carried in the ancillary VGPR.  The standalone
+	 * compiler has no later whole-pipeline link pass to preserve that input,
+	 * so keep the lowered system value explicit before shader-info computes
+	 * SPI_PS_INPUT_ENA and compacts unused pixel-shader arguments. */
+	if (multiview && nir->info.stage == MESA_SHADER_FRAGMENT)
+		BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_LAYER_ID);
 	radv_nir_lower_io(nir);
 	if (opts.optimise) {
 		NIR_PASS(_, nir, nir_lower_io_to_scalar,
@@ -2355,6 +2387,7 @@ static OpenAgcPsbcResult compile_shader_internal(
 
 	fprintf(stderr, "[psbc] gfx_state setup\n");
 	struct radv_graphics_state_key gfx_state = {0};
+	gfx_state.has_multiview_view_index = pipeline && pipeline->multiview;
 	gfx_state.ts.patch_control_points = opts.tess_control_points;
 	const uint32_t rasterization_samples = pipeline &&
 		pipeline->rasterization_samples ? pipeline->rasterization_samples : 1u;
@@ -2523,7 +2556,8 @@ static OpenAgcPsbcResult compile_shader_internal(
 	 * here. Without it, param_exports remains zero and NGG emits only the
 	 * hardware-required dummy parameter, which the PS reads as constant 1. */
 	if (opts.stage == MESA_SHADER_VERTEX ||
-	    opts.stage == MESA_SHADER_TESS_EVAL) {
+	    opts.stage == MESA_SHADER_TESS_EVAL ||
+	    opts.stage == MESA_SHADER_GEOMETRY) {
 		memset(stage.info.outinfo.vs_output_param_offset,
 		       AC_EXP_PARAM_UNDEFINED,
 		       sizeof(stage.info.outinfo.vs_output_param_offset));
@@ -2534,6 +2568,9 @@ static OpenAgcPsbcResult compile_shader_internal(
 					(uint8_t)param_exports++;
 		}
 		stage.info.outinfo.param_exports = (uint8_t)param_exports;
+		if (param_exports != 0u)
+			fprintf(stderr, "[psbc] Parameter exports: stage=%u count=%u\n",
+				(unsigned)opts.stage, param_exports);
 	}
 	if (opts.ngg && opts.stage == MESA_SHADER_VERTEX) {
 		stage.info.has_ngg_culling = false;

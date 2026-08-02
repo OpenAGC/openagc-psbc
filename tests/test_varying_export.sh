@@ -153,6 +153,10 @@ if ! grep -Eq 'separate NGG halves: ES-front \+ GS-back' "$tmpdir/geometry.log";
     echo "geometry shader was not compiled as separate PS5 NGG halves" >&2
     exit 1
 fi
+if ! grep -Eq 'Parameter exports: stage=3 count=1' "$tmpdir/geometry.log"; then
+    echo "geometry user varying was not assigned a fragment parameter export" >&2
+    exit 1
+fi
 
 if ! record_has_value "$tmpdir/geometry_back.sb" 1314411600; then
     echo "missing GS-back continuation-PC user SGPR placeholder" >&2

@@ -69,6 +69,17 @@ builds. Vulkan-PS5's dynamic-ID `subgroupBroadcast` compute probe compiled as
 Wave32 and passed twice through cleanup, execution, readback, teardown, and
 relaunch on exact PS5 FW 5.50 with identical ELF bytes.
 
+Compiler API 20 emits OpenAGC reflection API 19 and adds the pipeline
+`multiview` contract. Vertex `ViewIndex` is preserved as a typed reflected
+user SGPR and exported as the render-target layer; fragment `ViewIndex` is
+lowered to that layer's ancillary input. The standalone compiler explicitly
+retains the ancillary input through argument compaction, with vertex and
+fragment library regressions covering both halves. Vulkan-PS5's view-mask
+`0x21` probe rendered red view 0 and blue view 5 twice through cleanup,
+readback, teardown, and immediate relaunch on exact FW 5.50 using ELF SHA-256
+`00b5361b49d00fdb133ce2e2882618be82cba918df7b83732e268b8a96b01e22`.
+The identical-byte FW 11.60 replay is deferred to the final endpoint gate.
+
 Reflection must describe every compiler-derived requirement needed for safe
 pipeline creation, including:
 
@@ -439,7 +450,10 @@ export 0, preserves all three channels of a `vec3` varying, and emits Wave32
 state for both NGG and fragment stages. It also compiles a pass-through API
 geometry shader as a merged VS+GS NGG program and checks its maximum-vertex,
 output-primitive, Wave32 state, ES-front executable placement, and the
-PS5-required GS program pair:
+PS5-required GS program pair. The geometry regression also carries a user
+varying through GS to FS and verifies that the GS-back record owns fragment
+parameter export 0; this prevents position-only geometry coverage from hiding
+a missing varying export:
 
 ```sh
 make test
@@ -451,7 +465,8 @@ The API geometry regression validates compiler metadata and record layout,
 including unit hardware ESGS offsets, the separate 21-dword shader stride,
 and the required gfx1013 GFX10 `GE_CNTL` adjustment.
 The retained compiler regression suite passes with the FW 5.50 pass-through
-geometry fixes.
+geometry fixes. Geometry shaders now use the same deterministic pre-raster
+parameter-export assignment as vertex and tessellation-evaluation shaders.
 
 ### Build notes
 

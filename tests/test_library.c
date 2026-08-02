@@ -463,6 +463,52 @@ static void test_draw_parameters(const uint32_t *spirv, size_t size)
     openagcPsbcFreeOutput(&output);
 }
 
+static void test_multiview(const uint32_t *vertex_spirv, size_t vertex_size,
+                           const uint32_t *fragment_spirv,
+                           size_t fragment_size)
+{
+    const OpenAgcPsbcPipelineContext pipeline = {
+        .color_attachment_count = 1,
+        .multiview = true,
+    };
+    const OpenAgcPsbcCompileInfo info = {
+        .api_version = OPENAGC_PSBC_API_VERSION,
+        .stage = OPENAGC_PSBC_STAGE_VERTEX,
+        .spirv = vertex_spirv,
+        .spirv_size = vertex_size,
+        .entry_point = "main",
+        .pipeline = &pipeline,
+        .optimize = true,
+    };
+    OpenAgcPsbcOutput output = {0};
+    bool found_view_index = false;
+
+    assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
+    validate_record(&output);
+    for (uint32_t i = 0; i < output.metadata.user_sgpr_count; ++i) {
+        const OpenAgcPsbcUserSgpr *sgpr = &output.metadata.user_sgprs[i];
+        if (sgpr->kind != OPENAGC_PSBC_USER_SGPR_VIEW_INDEX)
+            continue;
+        assert(sgpr->index == 0);
+        assert(sgpr->dword_count == 1);
+        found_view_index = true;
+    }
+    assert(found_view_index);
+    assert(output.metadata.system_sgpr_mask &
+           AGC_SHADER_SYSTEM_SGPR_VIEW_INDEX_BIT);
+    openagcPsbcFreeOutput(&output);
+
+    OpenAgcPsbcCompileInfo fragment_info = info;
+    fragment_info.stage = OPENAGC_PSBC_STAGE_FRAGMENT;
+    fragment_info.spirv = fragment_spirv;
+    fragment_info.spirv_size = fragment_size;
+    memset(&output, 0, sizeof(output));
+    assert(openagcPsbcCompile(&fragment_info, &output) ==
+           OPENAGC_PSBC_SUCCESS);
+    validate_record(&output);
+    openagcPsbcFreeOutput(&output);
+}
+
 typedef struct CompileThread {
     const uint32_t *spirv;
     size_t size;
@@ -767,7 +813,7 @@ static void test_tessellation_linked_locations(
 
 int main(int argc, char **argv)
 {
-    assert(argc == 16);
+    assert(argc == 18);
     OpenAgcPsbcOutput output;
     memset(&output, 0xa5, sizeof(output));
     assert(openagcPsbcCompile(NULL, &output) ==
@@ -777,7 +823,8 @@ int main(int argc, char **argv)
     size_t geometry_size, tess_vertex_size, tess_control_size;
     size_t tess_evaluation_size, linked_control_size, linked_evaluation_size;
     size_t draw_parameters_size, dual_source_size, sample_shading_size;
-    size_t integer_uint_size, integer_sint_size;
+    size_t integer_uint_size, integer_sint_size, multiview_size,
+           multiview_fragment_size;
     uint32_t *vertex = read_spirv(argv[1], &vertex_size);
     uint32_t *fragment = read_spirv(argv[2], &fragment_size);
     uint32_t *compute = read_spirv(argv[3], &compute_size);
@@ -794,6 +841,9 @@ int main(int argc, char **argv)
     uint32_t *sample_shading = read_spirv(argv[13], &sample_shading_size);
     uint32_t *integer_uint = read_spirv(argv[14], &integer_uint_size);
     uint32_t *integer_sint = read_spirv(argv[15], &integer_sint_size);
+    uint32_t *multiview = read_spirv(argv[16], &multiview_size);
+    uint32_t *multiview_fragment =
+        read_spirv(argv[17], &multiview_fragment_size);
     test_vertex(vertex, vertex_size);
     test_specialization(fragment, fragment_size);
     test_resources(compute, compute_size);
@@ -808,6 +858,8 @@ int main(int argc, char **argv)
         vertex, vertex_size, linked_control, linked_control_size,
         linked_evaluation, linked_evaluation_size);
     test_draw_parameters(draw_parameters, draw_parameters_size);
+    test_multiview(multiview, multiview_size, multiview_fragment,
+                   multiview_fragment_size);
     test_dual_source_blend(dual_source, dual_source_size,
                            vertex, vertex_size);
     test_integer_color_export(fragment, fragment_size);
@@ -822,6 +874,8 @@ int main(int argc, char **argv)
     test_sample_shading(sample_shading, sample_shading_size,
                         fragment, fragment_size);
     test_alpha_to_one(sample_shading, sample_shading_size);
+    free(multiview);
+    free(multiview_fragment);
     free(integer_sint);
     free(integer_uint);
     free(sample_shading);

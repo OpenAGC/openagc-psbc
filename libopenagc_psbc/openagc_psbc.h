@@ -16,7 +16,7 @@ extern "C" {
  * API 16 appended alpha_to_one to OpenAgcPsbcPipelineContext. API 17 marks
  * alpha-to-one in compiler reflection and omits unused pipeline-layout
  * descriptors from each stage's reflected resource contract. */
-#define OPENAGC_PSBC_API_VERSION 19u
+#define OPENAGC_PSBC_API_VERSION 20u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_SETS 8u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS \
     AGC_SHADER_MAX_DESCRIPTOR_BINDINGS
@@ -134,6 +134,8 @@ typedef struct OpenAgcPsbcPipelineContext {
     bool robust_buffer_access;
     /* Forces every fragment color export alpha component to 1.0. */
     bool alpha_to_one;
+    /* Preserves ViewIndex and exports the selected view as the target layer. */
+    bool multiview;
 } OpenAgcPsbcPipelineContext;
 
 typedef struct OpenAgcPsbcCompileInfo {
@@ -192,6 +194,8 @@ typedef AgcShaderUserSgprKind OpenAgcPsbcUserSgprKind;
     AGC_SHADER_USER_SGPR_DRAW_INDEX
 #define OPENAGC_PSBC_USER_SGPR_NUM_WORKGROUPS \
     AGC_SHADER_USER_SGPR_NUM_WORKGROUPS
+#define OPENAGC_PSBC_USER_SGPR_VIEW_INDEX \
+    AGC_SHADER_USER_SGPR_VIEW_INDEX
 typedef AgcShaderUserSgpr OpenAgcPsbcUserSgpr;
 typedef AgcShaderDescriptorMapping OpenAgcPsbcDescriptorMapping;
 typedef AgcShaderReflection OpenAgcPsbcMetadata;
