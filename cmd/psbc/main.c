@@ -1529,6 +1529,13 @@ static AgcShaderComponentClass reflection_component_class(
     const nir_shader* nir, uint32_t location,
     OpenAgcPsbcColorExportFormat format)
 {
+	/* A pipeline-forced packed integer export is authoritative. Late NIR
+	 * lowering may represent its transport variable as float even though the
+	 * Vulkan fragment output and SPI export remain integer typed. */
+	if (format == OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR)
+		return AGC_SHADER_COMPONENT_UINT;
+	if (format == OPENAGC_PSBC_COLOR_EXPORT_SINT16_ABGR)
+		return AGC_SHADER_COMPONENT_SINT;
 	nir_foreach_shader_out_variable(variable, nir) {
 		if (variable->data.location != FRAG_RESULT_DATA0 + location)
 			continue;
@@ -1541,10 +1548,6 @@ static AgcShaderComponentClass reflection_component_class(
 			return AGC_SHADER_COMPONENT_FLOAT_OR_NORMALIZED;
 		}
 	}
-	if (format == OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR)
-		return AGC_SHADER_COMPONENT_UINT;
-	if (format == OPENAGC_PSBC_COLOR_EXPORT_SINT16_ABGR)
-		return AGC_SHADER_COMPONENT_SINT;
 	return AGC_SHADER_COMPONENT_FLOAT_OR_NORMALIZED;
 }
 
@@ -1579,6 +1582,7 @@ static void fill_output_metadata(
     const struct ac_shader_config* config,
     const struct radv_shader_args* args,
     const nir_shader* nir, const nir_shader* front_nir,
+    const AgcShaderComponentClass* color_component_classes,
     const CmdOptions* opts, OpenAgcPsbcOutput* output,
     uint32_t tess_control_points, uint32_t tess_patches)
 {
@@ -1664,8 +1668,13 @@ static void fill_output_metadata(
 				(OpenAgcPsbcColorExportFormat)
 				((info->ps.spi_shader_col_format >> (i * 4u)) & 0xfu);
 			metadata->color_exports[i].component_class =
-				reflection_component_class(nir, i,
-					metadata->color_exports[i].format);
+				metadata->color_exports[i].format ==
+					OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR ?
+					AGC_SHADER_COMPONENT_UINT :
+				metadata->color_exports[i].format ==
+					OPENAGC_PSBC_COLOR_EXPORT_SINT16_ABGR ?
+					AGC_SHADER_COMPONENT_SINT :
+					color_component_classes[i];
 			metadata->color_exports[i].write_mask = write_mask;
 		}
 	}
@@ -1826,10 +1835,18 @@ static void fill_output_metadata(
 		}
 	}
 	location = args->user_sgprs_locs.shader_data[AC_UD_VS_VERTEX_BUFFERS];
-	if (location.sgpr_idx >= 0)
-		add_user_sgpr(metadata, OPENAGC_PSBC_USER_SGPR_VERTEX_BUFFER_TABLE,
-		              0, user_data_base + (uint32_t)location.sgpr_idx,
-		              location.num_sgprs);
+	if (location.sgpr_idx >= 0) {
+		if (nir->info.stage == MESA_SHADER_COMPUTE)
+			add_user_sgpr(metadata,
+			              OPENAGC_PSBC_USER_SGPR_NUM_WORKGROUPS,
+			              0, user_data_base + (uint32_t)location.sgpr_idx,
+			              location.num_sgprs);
+		else
+			add_user_sgpr(metadata,
+			              OPENAGC_PSBC_USER_SGPR_VERTEX_BUFFER_TABLE,
+			              0, user_data_base + (uint32_t)location.sgpr_idx,
+			              location.num_sgprs);
+	}
 	location = args->user_sgprs_locs.shader_data[
 		AC_UD_VS_BASE_VERTEX_START_INSTANCE];
 	if (location.sgpr_idx >= 0) {
@@ -1963,6 +1980,13 @@ static OpenAgcPsbcResult compile_shader_internal(
 	compiler_info.key.ps_wave_size = 32;  /* PS5 PS uses wave32 */
 	compiler_info.key.cs_wave_size = 32;  /* PS5 CS uses wave32 */
 	compiler_info.key.rt_wave_size = 64;
+	/* The pipeline context selects one fixed gfx1013 subgroup width.  The
+	 * required-size stage key below is the authoritative constraint; these
+	 * limits keep the API-visible NIR subgroup contract consistent with it. */
+	const uint32_t subgroup_size = opts.wave32 ? 32u : 64u;
+	compiler_info.subgroup_size = subgroup_size;
+	compiler_info.min_subgroup_size = subgroup_size;
+	compiler_info.max_subgroup_size = subgroup_size;
 	compiler_info.key.family = chipfamily;
 	compiler_info.debug.family = chipfamily;
 	if (opts.verbose) {
@@ -2031,6 +2055,8 @@ static OpenAgcPsbcResult compile_shader_internal(
 	stage.entrypoint = opts.entrypoint;
 	stage.spec_info = specialization_info.mapEntryCount ? &specialization_info : NULL;
 	stage.key.optimisations_disabled = !opts.optimise;
+	stage.key.subgroup_required_size = opts.wave32 ?
+		RADV_REQUIRED_WAVE32 : RADV_REQUIRED_WAVE64;
 	VkSpecializationMapEntry pre_specialization_entries[
 		OPENAGC_PSBC_MAX_SPECIALIZATION_CONSTANTS];
 	VkSpecializationInfo pre_specialization_info = {0};
@@ -2058,6 +2084,8 @@ static OpenAgcPsbcResult compile_shader_internal(
 	pre_stage.spec_info = pre_specialization_info.mapEntryCount ?
 		&pre_specialization_info : NULL;
 	pre_stage.key.optimisations_disabled = !opts.optimise;
+	pre_stage.key.subgroup_required_size = opts.wave32 ?
+		RADV_REQUIRED_WAVE32 : RADV_REQUIRED_WAVE64;
 	VkSpecializationMapEntry interface_specialization_entries[
 		OPENAGC_PSBC_MAX_SPECIALIZATION_CONSTANTS];
 	VkSpecializationInfo interface_specialization_info = {0};
@@ -2093,6 +2121,8 @@ static OpenAgcPsbcResult compile_shader_internal(
 	interface_stage.spec_info = interface_specialization_info.mapEntryCount ?
 		&interface_specialization_info : NULL;
 	interface_stage.key.optimisations_disabled = !opts.optimise;
+	interface_stage.key.subgroup_required_size = opts.wave32 ?
+		RADV_REQUIRED_WAVE32 : RADV_REQUIRED_WAVE64;
 
 	/* SPIR-V to NIR */
 	const struct radv_spirv_to_nir_options spirv_options = {
@@ -2109,6 +2139,18 @@ static OpenAgcPsbcResult compile_shader_internal(
 	if (!nir) {
 		compiler_fatal(OPENAGC_PSBC_ERROR_NIR,
 		               "SPIRV to NIR compilation failed");
+	}
+	AgcShaderComponentClass
+		color_component_classes[AGC_SHADER_MAX_COLOR_EXPORTS] = {0};
+	if (opts.stage == MESA_SHADER_FRAGMENT) {
+		/* Preserve the source output type before RADV's late export lowering
+		 * rewrites the transport variables to floating-point payloads. The
+		 * 32_R/GR/ABGR export encodings are shared by float and integer targets,
+		 * so their component class cannot be reconstructed from the final SPI
+		 * format alone. */
+		for (uint32_t i = 0u; i < AGC_SHADER_MAX_COLOR_EXPORTS; ++i)
+			color_component_classes[i] = reflection_component_class(
+				nir, i, OPENAGC_PSBC_COLOR_EXPORT_DEFAULT);
 	}
 	const uint32_t gs_output_prim = opts.stage == MESA_SHADER_GEOMETRY
 	    ? nir->info.gs.output_primitive
@@ -2616,7 +2658,8 @@ static OpenAgcPsbcResult compile_shader_internal(
 	buildshaderbinary(&buildctx, code, code_dw, front_code, front_code_dw);
 	fill_output_metadata(pipeline, layout_storage, &binary->info,
 	                     front_binary ? &front_binary->info : NULL,
-	                     &binary->config, &stage.args, nir, pre_nir, &opts,
+	                     &binary->config, &stage.args, nir, pre_nir,
+	                     color_component_classes, &opts,
 	                     output,
 	                     opts.tess_control_points,
 	                     opts.tess_patches);

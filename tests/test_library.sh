@@ -19,9 +19,12 @@ trap 'rm -rf "$tmpdir"' EXIT HUP INT TERM
 "$compiler" -V tests/library_draw_parameters.vert -o "$tmpdir/draw_parameters.spv" >/dev/null
 "$compiler" -V tests/library_dual_source.frag -o "$tmpdir/dual_source.spv" >/dev/null
 "$compiler" -V tests/library_sample_shading.frag -o "$tmpdir/sample_shading.spv" >/dev/null
+"$compiler" -V tests/library_uint.frag -o "$tmpdir/integer_uint.spv" >/dev/null
+"$compiler" -V tests/library_sint.frag -o "$tmpdir/integer_sint.spv" >/dev/null
 "$test_binary" "$tmpdir/vertex.spv" "$tmpdir/fragment.spv" \
     "$tmpdir/compute.spv" "$tmpdir/pre_vertex.spv" "$tmpdir/geometry.spv" \
     "$tmpdir/tess_vertex.spv" "$tmpdir/tess_control.spv" \
     "$tmpdir/tess_evaluation.spv" "$tmpdir/linked_control.spv" \
     "$tmpdir/linked_evaluation.spv" "$tmpdir/draw_parameters.spv" \
-    "$tmpdir/dual_source.spv" "$tmpdir/sample_shading.spv"
+    "$tmpdir/dual_source.spv" "$tmpdir/sample_shading.spv" \
+    "$tmpdir/integer_uint.spv" "$tmpdir/integer_sint.spv"

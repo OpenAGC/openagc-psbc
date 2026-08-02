@@ -249,6 +249,33 @@ static void test_integer_color_export(const uint32_t *spirv, size_t size)
     assert(!output.shader.data);
 }
 
+static void test_typed_integer_color_export(const uint32_t *spirv, size_t size,
+                                            OpenAgcPsbcColorExportFormat format,
+                                            AgcShaderComponentClass class)
+{
+    OpenAgcPsbcPipelineContext pipeline = {
+        .color_attachment_count = 1,
+        .color_export_formats = {format},
+    };
+    const OpenAgcPsbcCompileInfo info = {
+        .api_version = OPENAGC_PSBC_API_VERSION,
+        .stage = OPENAGC_PSBC_STAGE_FRAGMENT,
+        .spirv = spirv,
+        .spirv_size = size,
+        .entry_point = "main",
+        .pipeline = &pipeline,
+        .optimize = true,
+    };
+    OpenAgcPsbcOutput output = {0};
+    assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
+    validate_record(&output);
+    assert(output.metadata.color_export_count == 1);
+    assert(output.metadata.color_exports[0].format == format);
+    assert(output.metadata.color_exports[0].component_class == class);
+    assert(output.metadata.color_exports[0].write_mask == 0xfu);
+    openagcPsbcFreeOutput(&output);
+}
+
 static void test_sample_shading(const uint32_t *spirv, size_t size,
                                 const uint32_t *ordinary_spirv,
                                 size_t ordinary_size)
@@ -740,7 +767,7 @@ static void test_tessellation_linked_locations(
 
 int main(int argc, char **argv)
 {
-    assert(argc == 14);
+    assert(argc == 16);
     OpenAgcPsbcOutput output;
     memset(&output, 0xa5, sizeof(output));
     assert(openagcPsbcCompile(NULL, &output) ==
@@ -750,6 +777,7 @@ int main(int argc, char **argv)
     size_t geometry_size, tess_vertex_size, tess_control_size;
     size_t tess_evaluation_size, linked_control_size, linked_evaluation_size;
     size_t draw_parameters_size, dual_source_size, sample_shading_size;
+    size_t integer_uint_size, integer_sint_size;
     uint32_t *vertex = read_spirv(argv[1], &vertex_size);
     uint32_t *fragment = read_spirv(argv[2], &fragment_size);
     uint32_t *compute = read_spirv(argv[3], &compute_size);
@@ -764,6 +792,8 @@ int main(int argc, char **argv)
     uint32_t *draw_parameters = read_spirv(argv[11], &draw_parameters_size);
     uint32_t *dual_source = read_spirv(argv[12], &dual_source_size);
     uint32_t *sample_shading = read_spirv(argv[13], &sample_shading_size);
+    uint32_t *integer_uint = read_spirv(argv[14], &integer_uint_size);
+    uint32_t *integer_sint = read_spirv(argv[15], &integer_sint_size);
     test_vertex(vertex, vertex_size);
     test_specialization(fragment, fragment_size);
     test_resources(compute, compute_size);
@@ -781,9 +811,19 @@ int main(int argc, char **argv)
     test_dual_source_blend(dual_source, dual_source_size,
                            vertex, vertex_size);
     test_integer_color_export(fragment, fragment_size);
+    test_typed_integer_color_export(integer_uint, integer_uint_size,
+        OPENAGC_PSBC_COLOR_EXPORT_UINT16_ABGR, AGC_SHADER_COMPONENT_UINT);
+    test_typed_integer_color_export(integer_sint, integer_sint_size,
+        OPENAGC_PSBC_COLOR_EXPORT_SINT16_ABGR, AGC_SHADER_COMPONENT_SINT);
+    test_typed_integer_color_export(integer_uint, integer_uint_size,
+        OPENAGC_PSBC_COLOR_EXPORT_32_R, AGC_SHADER_COMPONENT_UINT);
+    test_typed_integer_color_export(integer_sint, integer_sint_size,
+        OPENAGC_PSBC_COLOR_EXPORT_32_R, AGC_SHADER_COMPONENT_SINT);
     test_sample_shading(sample_shading, sample_shading_size,
                         fragment, fragment_size);
     test_alpha_to_one(sample_shading, sample_shading_size);
+    free(integer_sint);
+    free(integer_uint);
     free(sample_shading);
     free(dual_source);
     free(draw_parameters);

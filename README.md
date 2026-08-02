@@ -60,6 +60,15 @@ also marks fragment binaries compiled with the alpha-to-one epilog so the
 native pipeline can reject state/shader mismatches, and omits push-constant
 and indirect-descriptor user SGPRs when the reflected interface uses neither.
 
+Compiler API 19 emits OpenAGC reflection API 18 and distinguishes compute
+`NumWorkGroups` from the union slot used for vertex-buffer tables in graphics
+stages. A requested Wave32 or Wave64 size is now an authoritative pipeline
+constraint even when subgroup intrinsics trigger Mesa's wider-wave heuristic.
+This is covered by the generic compiler suite and clean host and Prospero
+builds. Vulkan-PS5's dynamic-ID `subgroupBroadcast` compute probe compiled as
+Wave32 and passed twice through cleanup, execution, readback, teardown, and
+relaunch on exact PS5 FW 5.50 with identical ELF bytes.
+
 Reflection must describe every compiler-derived requirement needed for safe
 pipeline creation, including:
 
@@ -78,6 +87,14 @@ attachment/export, blend, sample-count, wave, or stage-linkage mismatches
 before emitting commands. In particular, FP/normalized exports are not
 interchangeable with UINT/SINT attachments and integer render targets are not
 blendable.
+
+Fragment reflection preserves the source output component class before Mesa's
+late export lowering rewrites the transport variable. This is required for
+shared `32_R`/`32_GR`/`32_ABGR` encodings, whose numeric class cannot be
+reconstructed from the SPI format alone; packed UINT16/SINT16 exports remain
+authoritative integer contracts. Library tests cover unsigned and signed
+source outputs through both packed and shared export encodings. The resulting
+Vulkan attachment path passed 36 bit-exact formats twice on PS5 FW 5.500.008.
 
 Compiler/runtime evolution follows these rules:
 

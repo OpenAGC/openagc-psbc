@@ -388,7 +388,12 @@ radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info,
 
    unsigned wave_size;
 
-   if (nir->info.min_subgroup_size == nir->info.max_subgroup_size) {
+   if (rss_info.requiredSubgroupSize) {
+      /* An explicit required subgroup size is authoritative.  Gathering NIR
+       * info may mark wide subgroup intrinsics as requiring Wave64, but that
+       * heuristic must not override the pipeline-stage contract. */
+      wave_size = rss_info.requiredSubgroupSize;
+   } else if (nir->info.min_subgroup_size == nir->info.max_subgroup_size) {
       wave_size = nir->info.min_subgroup_size;
    } else if (mesa_shader_stage_uses_workgroup(nir->info.stage)) {
       const unsigned local_size =

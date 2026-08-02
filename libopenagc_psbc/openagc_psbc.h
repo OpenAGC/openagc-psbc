@@ -16,7 +16,7 @@ extern "C" {
  * API 16 appended alpha_to_one to OpenAgcPsbcPipelineContext. API 17 marks
  * alpha-to-one in compiler reflection and omits unused pipeline-layout
  * descriptors from each stage's reflected resource contract. */
-#define OPENAGC_PSBC_API_VERSION 18u
+#define OPENAGC_PSBC_API_VERSION 19u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_SETS 8u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS \
     AGC_SHADER_MAX_DESCRIPTOR_BINDINGS
@@ -190,6 +190,8 @@ typedef AgcShaderUserSgprKind OpenAgcPsbcUserSgprKind;
     AGC_SHADER_USER_SGPR_INDIRECT_DESCRIPTOR_SETS
 #define OPENAGC_PSBC_USER_SGPR_DRAW_INDEX \
     AGC_SHADER_USER_SGPR_DRAW_INDEX
+#define OPENAGC_PSBC_USER_SGPR_NUM_WORKGROUPS \
+    AGC_SHADER_USER_SGPR_NUM_WORKGROUPS
 typedef AgcShaderUserSgpr OpenAgcPsbcUserSgpr;
 typedef AgcShaderDescriptorMapping OpenAgcPsbcDescriptorMapping;
 typedef AgcShaderReflection OpenAgcPsbcMetadata;
