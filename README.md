@@ -69,7 +69,10 @@ builds. Vulkan-PS5's dynamic-ID `subgroupBroadcast` compute probe compiled as
 Wave32 and passed twice through cleanup, execution, readback, teardown, and
 relaunch on exact PS5 FW 5.50 with identical ELF bytes.
 
-Compiler API 20 emits OpenAGC reflection API 19 and adds the pipeline
+Compiler API 22 requires each compile request to provide the qualified
+`address32_hi` dword used to reconstruct PS5 shader ABI pointers. It emits
+OpenAGC reflection API 20 (reflection structure v3), records that high dword
+in every artifact, and adds the pipeline
 `multiview` contract. Vertex `ViewIndex` is preserved as a typed reflected
 user SGPR and exported as the render-target layer; fragment `ViewIndex` is
 lowered to that layer's ancillary input. The standalone compiler explicitly
@@ -79,6 +82,13 @@ fragment library regressions covering both halves. Vulkan-PS5's view-mask
 readback, teardown, and immediate relaunch on exact FW 5.50 using ELF SHA-256
 `00b5361b49d00fdb133ce2e2882618be82cba918df7b83732e268b8a96b01e22`.
 The identical-byte FW 11.60 replay is deferred to the final endpoint gate.
+
+OpenAGC validates the recorded `address32_hi` against the device's isolated
+command-resource arena before allocating a native shader. An artifact built
+for another 4 GiB window, or a legacy reflection artifact that uses an
+address32 resource pointer without recording its window, is rejected. Runtime
+compilers must query `agcGetDeviceAddress32High` after device creation and pass
+that exact value in `OpenAgcPsbcCompileInfo`.
 
 Reflection must describe every compiler-derived requirement needed for safe
 pipeline creation, including:
@@ -278,6 +288,7 @@ OpenAgcPsbcPipelineContext pipeline = {
 };
 OpenAgcPsbcCompileInfo info = {
     .api_version = OPENAGC_PSBC_API_VERSION,
+    .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
     .stage = OPENAGC_PSBC_STAGE_FRAGMENT,
     .spirv = words,
     .spirv_size = byte_count,

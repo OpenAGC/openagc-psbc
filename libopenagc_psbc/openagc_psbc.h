@@ -16,7 +16,9 @@ extern "C" {
  * API 16 appended alpha_to_one to OpenAgcPsbcPipelineContext. API 17 marks
  * alpha-to-one in compiler reflection and omits unused pipeline-layout
  * descriptors from each stage's reflected resource contract. */
-#define OPENAGC_PSBC_API_VERSION 20u
+/* API 22 emits reflection v3, binding each address32 shader ABI artifact to
+ * the compile request's high dword. */
+#define OPENAGC_PSBC_API_VERSION 22u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_SETS 8u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS \
     AGC_SHADER_MAX_DESCRIPTOR_BINDINGS
@@ -140,6 +142,8 @@ typedef struct OpenAgcPsbcPipelineContext {
 
 typedef struct OpenAgcPsbcCompileInfo {
     uint32_t api_version;
+    /* Required high dword for gfx1013 address32 shader ABI pointers. */
+    uint32_t address32_hi;
     OpenAgcPsbcStage stage;
     const uint32_t *spirv;
     size_t spirv_size;

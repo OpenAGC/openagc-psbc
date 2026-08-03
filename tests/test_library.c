@@ -1,6 +1,7 @@
 #include "openagc_psbc.h"
 
 #include <agc_shader.h>
+#include <agc_graphics.h>
 #include <agc_registers.h>
 
 #include <assert.h>
@@ -41,6 +42,7 @@ static void validate_record(const OpenAgcPsbcOutput *output)
     assert(output->metadata.version == AGC_SHADER_REFLECTION_VERSION);
     assert(output->metadata.compiler_api_version ==
            AGC_SHADER_COMPILER_API_VERSION);
+    assert(output->metadata.address32_hi == AGC_GFX1013_ADDRESS32_HIGH);
     assert(output->metadata.shader_record_version == record->version);
     assert(output->metadata.stage < kAgcShaderStageCount);
     assert(output->metadata.wave_size == 32 ||
@@ -77,6 +79,7 @@ static void test_vertex(const uint32_t *spirv, size_t size)
     };
     const OpenAgcPsbcCompileInfo info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_VERTEX,
         .spirv = spirv,
         .spirv_size = size,
@@ -88,6 +91,22 @@ static void test_vertex(const uint32_t *spirv, size_t size)
     OpenAgcPsbcOutput robust_output = {0};
     assert(openagcPsbcGetApiVersion() == OPENAGC_PSBC_API_VERSION);
     assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
+    OpenAgcPsbcCompileInfo alternate_address32 = info;
+    alternate_address32.address32_hi = 3u;
+    OpenAgcPsbcOutput alternate_address32_output = {0};
+    assert(openagcPsbcCompile(&alternate_address32,
+                              &alternate_address32_output) ==
+           OPENAGC_PSBC_SUCCESS);
+    assert(alternate_address32_output.metadata.address32_hi == 3u);
+    assert(alternate_address32_output.metadata.stage_linkage_hash !=
+           output.metadata.stage_linkage_hash);
+    OpenAgcPsbcCompileInfo missing_address32 = info;
+    missing_address32.address32_hi = 0u;
+    OpenAgcPsbcOutput missing_address32_output = {0};
+    assert(openagcPsbcCompile(&missing_address32,
+                              &missing_address32_output) ==
+           OPENAGC_PSBC_ERROR_INVALID_ARGUMENT);
+    openagcPsbcFreeOutput(&alternate_address32_output);
     validate_record(&output);
     assert(output.metadata.vertex_descriptors_per_attribute == 0);
     assert(output.metadata.stage == kAgcShaderStageVs);
@@ -127,6 +146,7 @@ static void test_specialization(const uint32_t *spirv, size_t size)
     for (uint32_t i = 0; i < 2; ++i) {
         OpenAgcPsbcCompileInfo info = {
             .api_version = OPENAGC_PSBC_API_VERSION,
+            .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
             .stage = OPENAGC_PSBC_STAGE_FRAGMENT,
             .spirv = spirv,
             .spirv_size = size,
@@ -158,6 +178,7 @@ static void test_dual_source_blend(const uint32_t *spirv, size_t size,
     };
     const OpenAgcPsbcCompileInfo info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_FRAGMENT,
         .spirv = spirv,
         .spirv_size = size,
@@ -191,6 +212,7 @@ static void test_dual_source_blend(const uint32_t *spirv, size_t size,
 
     const OpenAgcPsbcCompileInfo vertex_info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_VERTEX,
         .spirv = vertex_spirv,
         .spirv_size = vertex_size,
@@ -214,6 +236,7 @@ static void test_integer_color_export(const uint32_t *spirv, size_t size)
     };
     const OpenAgcPsbcCompileInfo info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_FRAGMENT,
         .spirv = spirv,
         .spirv_size = size,
@@ -259,6 +282,7 @@ static void test_typed_integer_color_export(const uint32_t *spirv, size_t size,
     };
     const OpenAgcPsbcCompileInfo info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_FRAGMENT,
         .spirv = spirv,
         .spirv_size = size,
@@ -287,6 +311,7 @@ static void test_sample_shading(const uint32_t *spirv, size_t size,
     };
     const OpenAgcPsbcCompileInfo info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_FRAGMENT,
         .spirv = spirv,
         .spirv_size = size,
@@ -327,6 +352,7 @@ static void test_alpha_to_one(const uint32_t *spirv, size_t size)
     };
     const OpenAgcPsbcCompileInfo info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_FRAGMENT,
         .spirv = spirv,
         .spirv_size = size,
@@ -381,6 +407,7 @@ static void test_resources(const uint32_t *spirv, size_t size)
     };
     const OpenAgcPsbcCompileInfo info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_COMPUTE,
         .spirv = spirv,
         .spirv_size = size,
@@ -424,6 +451,7 @@ static void test_draw_parameters(const uint32_t *spirv, size_t size)
     };
     const OpenAgcPsbcCompileInfo info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_VERTEX,
         .spirv = spirv,
         .spirv_size = size,
@@ -473,6 +501,7 @@ static void test_multiview(const uint32_t *vertex_spirv, size_t vertex_size,
     };
     const OpenAgcPsbcCompileInfo info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_VERTEX,
         .spirv = vertex_spirv,
         .spirv_size = vertex_size,
@@ -531,6 +560,7 @@ static void *compile_thread(void *data)
     };
     const OpenAgcPsbcCompileInfo info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_COMPUTE,
         .spirv = thread->spirv,
         .spirv_size = thread->size,
@@ -578,6 +608,7 @@ static void test_pre_stage_specialization(const uint32_t *vertex,
     for (uint32_t i = 0; i < 2; ++i) {
         const OpenAgcPsbcCompileInfo info = {
             .api_version = OPENAGC_PSBC_API_VERSION,
+            .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
             .stage = OPENAGC_PSBC_STAGE_GEOMETRY,
             .spirv = geometry,
             .spirv_size = geometry_size,
@@ -654,6 +685,7 @@ static void test_tessellation_metadata(const uint32_t *vertex,
     };
     const OpenAgcPsbcCompileInfo control_info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_TESS_CONTROL,
         .spirv = tess_control,
         .spirv_size = tess_control_size,
@@ -671,6 +703,7 @@ static void test_tessellation_metadata(const uint32_t *vertex,
     };
     const OpenAgcPsbcCompileInfo evaluation_info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_TESS_EVALUATION,
         .spirv = tess_evaluation,
         .spirv_size = tess_evaluation_size,
@@ -684,6 +717,7 @@ static void test_tessellation_metadata(const uint32_t *vertex,
     };
     const OpenAgcPsbcCompileInfo geometry_info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_GEOMETRY,
         .spirv = geometry,
         .spirv_size = geometry_size,
@@ -786,6 +820,7 @@ static void test_tessellation_linked_locations(
     };
     const OpenAgcPsbcCompileInfo info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = OPENAGC_PSBC_STAGE_TESS_CONTROL,
         .spirv = tess_control,
         .spirv_size = tess_control_size,

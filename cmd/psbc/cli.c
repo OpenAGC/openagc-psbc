@@ -2,6 +2,8 @@
 
 #include "openagc_psbc.h"
 
+#include <agc_graphics.h>
+
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -326,6 +328,7 @@ int main(int argc, char **argv)
         read_file(options.pre_input_path, &pre_spirv_size) : NULL;
     OpenAgcPsbcCompileInfo compile_info = {
         .api_version = OPENAGC_PSBC_API_VERSION,
+        .address32_hi = AGC_GFX1013_ADDRESS32_HIGH,
         .stage = options.stage,
         .spirv = spirv,
         .spirv_size = spirv_size,

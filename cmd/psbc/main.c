@@ -1479,6 +1479,18 @@ static uint64_t reflection_hash_bytes(
 	return hash;
 }
 
+/* This is deliberately the same byte order as OpenAGC's v3 reflection
+ * validator: metadata is a portable sidecar, not a native-memory hash. */
+static uint64_t reflection_hash_u32_le(uint64_t hash, uint32_t value)
+{
+	const uint8_t bytes[4] = {
+		(uint8_t)(value >> 0u), (uint8_t)(value >> 8u),
+		(uint8_t)(value >> 16u), (uint8_t)(value >> 24u),
+	};
+
+	return reflection_hash_bytes(hash, bytes, sizeof(bytes));
+}
+
 static AgcShaderStage reflection_stage(mesa_shader_stage stage)
 {
 	switch (stage) {
@@ -1592,6 +1604,7 @@ static void fill_output_metadata(
 	metadata->stage = reflection_stage(nir->info.stage);
 	metadata->front_stage = kAgcShaderStageCount;
 	metadata->compiler_api_version = AGC_SHADER_COMPILER_API_VERSION;
+	metadata->address32_hi = opts->api_info->address32_hi;
 	metadata->wave_size = info->wave_size;
 	metadata->hash_algorithm = AGC_SHADER_HASH_FNV1A64;
 	const uint64_t user_varying_mask =
@@ -1903,8 +1916,10 @@ static void fill_output_metadata(
 		&metadata->stage_output_mask, sizeof(metadata->stage_output_mask));
 	linkage_hash = reflection_hash_bytes(linkage_hash,
 		&metadata->patch_input_mask, sizeof(metadata->patch_input_mask));
-	metadata->stage_linkage_hash = reflection_hash_bytes(linkage_hash,
+	linkage_hash = reflection_hash_bytes(linkage_hash,
 		&metadata->patch_output_mask, sizeof(metadata->patch_output_mask));
+	metadata->stage_linkage_hash = reflection_hash_u32_le(linkage_hash,
+		metadata->address32_hi);
 }
 
 static void mark_linked_tessellation_io(
@@ -1983,10 +1998,9 @@ static OpenAgcPsbcResult compile_shader_internal(
 	/* Construct radv_compiler_info */
 	struct radv_compiler_info compiler_info = {0};
 	compiler_info.ac = &ac_info;
-	/* PS5 flexible/garlic user allocations occupy the 0x2_xxxxxxxx VA range.
-	 * RADV passes descriptor-table addresses as one low SGPR and reconstructs
-	 * the pointer with this fixed high dword. */
-	compiler_info.hw.address32_hi = 2;
+	/* RADV passes address32 ABI pointers as one low SGPR and reconstructs
+	 * the pointer with the caller-qualified high dword. */
+	compiler_info.hw.address32_hi = opts.api_info->address32_hi;
 	compiler_info.key.ge_wave_size = opts.wave32 ? 32 : 64;
 	compiler_info.key.ps_wave_size = 32;  /* PS5 PS uses wave32 */
 	compiler_info.key.cs_wave_size = 32;  /* PS5 CS uses wave32 */
@@ -2770,6 +2784,7 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 	memset(output, 0, sizeof(*output));
 	if (!compile_info ||
 	    compile_info->api_version != OPENAGC_PSBC_API_VERSION ||
+	    compile_info->address32_hi == 0u ||
 	    !compile_info->spirv || !compile_info->entry_point ||
 	    strlen(compile_info->entry_point) >= AGC_SHADER_ENTRY_POINT_SIZE ||
 	    !compile_info->pipeline)
