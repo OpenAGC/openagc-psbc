@@ -2822,6 +2822,7 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 	         OPENAGC_PSBC_COLOR_EXPORT_DEFAULT) ||
 	    (pipeline->rasterization_samples != 0u &&
 	     pipeline->rasterization_samples != 1u &&
+	     pipeline->rasterization_samples != 2u &&
 	     pipeline->rasterization_samples != 4u) ||
 	    (pipeline->pixel_shader_sample_count != 0u &&
 	     pipeline->pixel_shader_sample_count != 1u &&

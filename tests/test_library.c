@@ -339,6 +339,15 @@ static void test_sample_shading(const uint32_t *spirv, size_t size,
            AGC_SHADER_REFLECTION_USES_SAMPLE_SHADING_BIT);
     openagcPsbcFreeOutput(&output);
 
+    pipeline.rasterization_samples = 2;
+    pipeline.pixel_shader_sample_count = 1;
+    assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
+    validate_record(&output);
+    assert(output.metadata.pixel_shader_sample_count == 2);
+    assert(output.metadata.flags &
+           AGC_SHADER_REFLECTION_USES_SAMPLE_SHADING_BIT);
+    openagcPsbcFreeOutput(&output);
+
     pipeline.rasterization_samples = 1;
     pipeline.pixel_shader_sample_count = 4;
     assert(openagcPsbcCompile(&info, &output) ==
