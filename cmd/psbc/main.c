@@ -2817,17 +2817,16 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 	    (pipeline->descriptor_binding_count && !pipeline->descriptor_bindings) ||
 	    pipeline->push_constant_size > 256u ||
 	    pipeline->color_attachment_count > 8u || !valid_color_exports ||
-	    (pipeline->dual_source_blend &&
-	     pipeline->color_export_formats[0] !=
-	         OPENAGC_PSBC_COLOR_EXPORT_DEFAULT) ||
 	    (pipeline->rasterization_samples != 0u &&
 	     pipeline->rasterization_samples != 1u &&
 	     pipeline->rasterization_samples != 2u &&
-	     pipeline->rasterization_samples != 4u) ||
+	     pipeline->rasterization_samples != 4u &&
+	     pipeline->rasterization_samples != 8u) ||
 	    (pipeline->pixel_shader_sample_count != 0u &&
 	     pipeline->pixel_shader_sample_count != 1u &&
 	     pipeline->pixel_shader_sample_count != 2u &&
-	     pipeline->pixel_shader_sample_count != 4u) ||
+	     pipeline->pixel_shader_sample_count != 4u &&
+	     pipeline->pixel_shader_sample_count != 8u) ||
 	    (pipeline->pixel_shader_sample_count >
 	     (pipeline->rasterization_samples ?
 	      pipeline->rasterization_samples : 1u)) ||

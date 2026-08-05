@@ -174,6 +174,9 @@ static void test_dual_source_blend(const uint32_t *spirv, size_t size,
 {
     const OpenAgcPsbcPipelineContext pipeline = {
         .color_attachment_count = 1,
+        .color_export_formats = {OPENAGC_PSBC_COLOR_EXPORT_FP16_ABGR},
+        .rasterization_samples = 2,
+        .pixel_shader_sample_count = 1,
         .dual_source_blend = true,
     };
     const OpenAgcPsbcCompileInfo info = {
@@ -335,6 +338,15 @@ static void test_sample_shading(const uint32_t *spirv, size_t size,
            OPENAGC_PSBC_SUCCESS);
     validate_record(&output);
     assert(output.metadata.pixel_shader_sample_count == 2);
+    assert(output.metadata.flags &
+           AGC_SHADER_REFLECTION_USES_SAMPLE_SHADING_BIT);
+    openagcPsbcFreeOutput(&output);
+
+    pipeline.rasterization_samples = 8;
+    pipeline.pixel_shader_sample_count = 1;
+    assert(openagcPsbcCompile(&info, &output) == OPENAGC_PSBC_SUCCESS);
+    validate_record(&output);
+    assert(output.metadata.pixel_shader_sample_count == 8);
     assert(output.metadata.flags &
            AGC_SHADER_REFLECTION_USES_SAMPLE_SHADING_BIT);
     openagcPsbcFreeOutput(&output);
