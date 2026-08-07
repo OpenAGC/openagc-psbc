@@ -6,6 +6,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -563,6 +564,8 @@ typedef struct CompileThread {
     const uint32_t *spirv;
     size_t size;
     OpenAgcPsbcResult result;
+    uint64_t code_hash;
+    uint64_t linkage_hash;
 } CompileThread;
 
 static void *compile_thread(void *data)
@@ -591,26 +594,52 @@ static void *compile_thread(void *data)
     };
     OpenAgcPsbcOutput output = {0};
     thread->result = openagcPsbcCompile(&info, &output);
-    if (thread->result == OPENAGC_PSBC_SUCCESS)
+    if (thread->result == OPENAGC_PSBC_SUCCESS) {
         validate_record(&output);
+        thread->code_hash = output.metadata.code_hash;
+        thread->linkage_hash = output.metadata.stage_linkage_hash;
+    }
     openagcPsbcFreeOutput(&output);
     return NULL;
 }
 
 static void test_concurrent_compile(const uint32_t *spirv, size_t size)
 {
-    enum { THREAD_COUNT = 4 };
+    enum { THREAD_COUNT = 8, ROUND_COUNT = 4 };
+    OpenAgcPsbcCompileTelemetry before = {0};
+    OpenAgcPsbcCompileTelemetry after = {0};
+    openagcPsbcGetCompileTelemetry(&before);
     pthread_t threads[THREAD_COUNT];
-    CompileThread inputs[THREAD_COUNT] = {0};
-    for (uint32_t i = 0; i < THREAD_COUNT; ++i) {
-        inputs[i].spirv = spirv;
-        inputs[i].size = size;
-        assert(pthread_create(&threads[i], NULL, compile_thread, &inputs[i]) == 0);
+    uint64_t expected_code_hash = 0;
+    uint64_t expected_linkage_hash = 0;
+    for (uint32_t round = 0; round < ROUND_COUNT; ++round) {
+        CompileThread inputs[THREAD_COUNT] = {0};
+        for (uint32_t i = 0; i < THREAD_COUNT; ++i) {
+            inputs[i].spirv = spirv;
+            inputs[i].size = size;
+            assert(pthread_create(&threads[i], NULL, compile_thread,
+                                  &inputs[i]) == 0);
+        }
+        for (uint32_t i = 0; i < THREAD_COUNT; ++i) {
+            assert(pthread_join(threads[i], NULL) == 0);
+            assert(inputs[i].result == OPENAGC_PSBC_SUCCESS);
+            if (!expected_code_hash) {
+                expected_code_hash = inputs[i].code_hash;
+                expected_linkage_hash = inputs[i].linkage_hash;
+            }
+            assert(inputs[i].code_hash == expected_code_hash);
+            assert(inputs[i].linkage_hash == expected_linkage_hash);
+        }
     }
-    for (uint32_t i = 0; i < THREAD_COUNT; ++i) {
-        assert(pthread_join(threads[i], NULL) == 0);
-        assert(inputs[i].result == OPENAGC_PSBC_SUCCESS);
-    }
+    openagcPsbcGetCompileTelemetry(&after);
+    assert(after.active_compiles == 0u);
+    assert(after.compile_calls >= before.compile_calls +
+           THREAD_COUNT * ROUND_COUNT);
+    if (openagcPsbcGetCapabilities() &
+        OPENAGC_PSBC_CAPABILITY_PARALLEL_COMPILE)
+        assert(after.max_active_compiles >= 2u);
+    else
+        assert(after.max_active_compiles <= 1u);
 }
 
 static void test_pre_stage_specialization(const uint32_t *vertex,

@@ -44,6 +44,12 @@ copy those bytes into the runtime struct; they do not reconstruct compiler
 metadata from register records or shader convention. The artifact is
 pointer-free and therefore safe to embed alongside its `.sb` shader file.
 
+`OPENAGC_PSBC_ARTIFACT_VERSION` is the compatibility key for a serialized
+compiler output, distinct from the call-level PSBC API version. Consumers that
+persist generated shader bytes must record it with the OpenAGC reflection and
+runtime identity, and the compiler must bump it whenever a code-generation or
+serialized-artifact change makes an older output unsafe to replay.
+
 For shader resources, pass the declared pipeline layout to the file compiler:
 `--descriptor-binding SET:BIND:TYPE:COUNT` (where `TYPE` is one of
 `sampler`, `combined-image-sampler`, `sampled-image`, `storage-image`,
@@ -269,10 +275,17 @@ counts, primitive mode, and tess-factor reads; consumers combine those values
 with OpenAGC's typed offchip-layout builder instead of using fixture-specific
 packed constants.
 
-The runtime entry point is thread-safe. Calls are serialized internally because
-the embedded Mesa compiler has process-global type state. Input buffers only
-need to remain valid for the duration of the call, and the output is initialized
-on both success and failure.
+The runtime entry point is thread-safe and compiles concurrently by default.
+Mesa's shared type cache already protects its mutable state internally, while
+PSBC keeps fatal-error recovery in thread-local storage and all pipeline
+layout/compiler state per call. `openagcPsbcGetCapabilities()` reports
+`OPENAGC_PSBC_CAPABILITY_PARALLEL_COMPILE`, and
+`openagcPsbcGetCompileTelemetry()` exposes total, active, and peak concurrent
+work for a qualified load-time report. A build may define
+`OPENAGC_PSBC_SERIALIZE_COMPILE=1` as a conservative fallback only after a
+specific platform/compiler integration proves unsafe under concurrent work.
+Input buffers need to remain valid only for the duration of the call, and the
+output is initialized on both success and failure.
 
 For PS5 fragment pipelines, `dual_source_blend` preserves the native gfx1013
 MRT0/MRT1 export path, maps the source-index-1 output to the second export, uses

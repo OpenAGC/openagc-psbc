@@ -19,6 +19,10 @@ extern "C" {
 /* API 22 emits reflection v3, binding each address32 shader ABI artifact to
  * the compile request's high dword. */
 #define OPENAGC_PSBC_API_VERSION 22u
+/* Bump when a compiler change can alter a serialized executable artifact
+ * without changing the callable API. Pipeline-cache consumers must reject a
+ * payload from a different artifact version. */
+#define OPENAGC_PSBC_ARTIFACT_VERSION 1u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_SETS 8u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS \
     AGC_SHADER_MAX_DESCRIPTOR_BINDINGS
@@ -38,6 +42,17 @@ typedef enum OpenAgcPsbcResult {
     OPENAGC_PSBC_ERROR_OUT_OF_MEMORY,
     OPENAGC_PSBC_ERROR_INTERNAL
 } OpenAgcPsbcResult;
+
+/* Parallel compilation is the normal path. A build can opt into the
+ * serialized fallback when a platform-specific compiler integration proves
+ * unsafe under concurrent Mesa/ACO work. */
+#define OPENAGC_PSBC_CAPABILITY_PARALLEL_COMPILE (UINT32_C(1) << 0)
+
+typedef struct OpenAgcPsbcCompileTelemetry {
+    uint64_t compile_calls;
+    uint32_t active_compiles;
+    uint32_t max_active_compiles;
+} OpenAgcPsbcCompileTelemetry;
 
 typedef enum OpenAgcPsbcStage {
     OPENAGC_PSBC_STAGE_VERTEX = 0,
@@ -211,9 +226,11 @@ typedef struct OpenAgcPsbcOutput {
 } OpenAgcPsbcOutput;
 
 /*
- * Compiles one pipeline-contextualized SPIR-V stage.  The function is safe to
- * call concurrently; compiler work is serialized internally because the Mesa
- * type system used by this build is process-global.
+ * Compiles one pipeline-contextualized SPIR-V stage. The function is safe to
+ * call concurrently and normal builds compile concurrently. A platform build
+ * may explicitly enable serialized compilation when its Mesa/ACO integration
+ * has demonstrated that concurrent work is unsafe; query capabilities to
+ * distinguish that fallback.
  *
  * On every return with a non-NULL output, output is initialized.  A successful
  * result owns shader.data and, when present, front_shader.data.  The optional
@@ -225,6 +242,9 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
     const OpenAgcPsbcCompileInfo *compile_info,
     OpenAgcPsbcOutput *output);
 uint32_t PS5_SYSV_ABI openagcPsbcGetApiVersion(void);
+uint32_t PS5_SYSV_ABI openagcPsbcGetCapabilities(void);
+void PS5_SYSV_ABI openagcPsbcGetCompileTelemetry(
+    OpenAgcPsbcCompileTelemetry *telemetry);
 void PS5_SYSV_ABI openagcPsbcFreeOutput(OpenAgcPsbcOutput *output);
 const char *PS5_SYSV_ABI openagcPsbcResultString(OpenAgcPsbcResult result);
 

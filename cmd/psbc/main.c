@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <setjmp.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -47,7 +48,34 @@ typedef struct CompilerErrorTrap {
 } CompilerErrorTrap;
 
 static _Thread_local CompilerErrorTrap* current_error_trap;
+#ifndef OPENAGC_PSBC_SERIALIZE_COMPILE
+#define OPENAGC_PSBC_SERIALIZE_COMPILE 0
+#endif
+#if OPENAGC_PSBC_SERIALIZE_COMPILE
 static pthread_mutex_t compiler_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
+static atomic_uint_fast64_t compiler_compile_calls;
+static atomic_uint_fast32_t compiler_active_compiles;
+static atomic_uint_fast32_t compiler_max_active_compiles;
+
+static void compiler_compile_begin(void)
+{
+	const uint_fast32_t active = atomic_fetch_add_explicit(
+		&compiler_active_compiles, 1u, memory_order_relaxed) + 1u;
+	uint_fast32_t maximum = atomic_load_explicit(
+		&compiler_max_active_compiles, memory_order_relaxed);
+	while (active > maximum && !atomic_compare_exchange_weak_explicit(
+		&compiler_max_active_compiles, &maximum, active,
+		memory_order_relaxed, memory_order_relaxed)) {}
+	atomic_fetch_add_explicit(&compiler_compile_calls, 1u,
+		memory_order_relaxed);
+}
+
+static void compiler_compile_end(void)
+{
+	atomic_fetch_sub_explicit(&compiler_active_compiles, 1u,
+		memory_order_relaxed);
+}
 
 /* Descriptor type sizes for GFX10 (no fmask) */
 static uint32_t
@@ -2929,7 +2957,10 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 	opts.num_vertex_attributes = pipeline->vertex_attribute_count;
 
 	CompilerErrorTrap trap = {.result = OPENAGC_PSBC_ERROR_INTERNAL};
+#if OPENAGC_PSBC_SERIALIZE_COMPILE
 	pthread_mutex_lock(&compiler_mutex);
+#endif
+	compiler_compile_begin();
 	current_error_trap = &trap;
 	OpenAgcPsbcResult result;
 	if (setjmp(trap.jump) == 0) {
@@ -2947,13 +2978,38 @@ OpenAgcPsbcResult PS5_SYSV_ABI openagcPsbcCompile(
 		result = trap.result;
 	}
 	current_error_trap = NULL;
+	compiler_compile_end();
+#if OPENAGC_PSBC_SERIALIZE_COMPILE
 	pthread_mutex_unlock(&compiler_mutex);
+#endif
 	return result;
 }
 
 uint32_t PS5_SYSV_ABI openagcPsbcGetApiVersion(void)
 {
 	return OPENAGC_PSBC_API_VERSION;
+}
+
+uint32_t PS5_SYSV_ABI openagcPsbcGetCapabilities(void)
+{
+#if OPENAGC_PSBC_SERIALIZE_COMPILE
+	return 0u;
+#else
+	return OPENAGC_PSBC_CAPABILITY_PARALLEL_COMPILE;
+#endif
+}
+
+void PS5_SYSV_ABI openagcPsbcGetCompileTelemetry(
+	OpenAgcPsbcCompileTelemetry *telemetry)
+{
+	if (!telemetry)
+		return;
+	telemetry->compile_calls = atomic_load_explicit(&compiler_compile_calls,
+		memory_order_relaxed);
+	telemetry->active_compiles = (uint32_t)atomic_load_explicit(
+		&compiler_active_compiles, memory_order_relaxed);
+	telemetry->max_active_compiles = (uint32_t)atomic_load_explicit(
+		&compiler_max_active_compiles, memory_order_relaxed);
 }
 
 void PS5_SYSV_ABI openagcPsbcFreeOutput(OpenAgcPsbcOutput* output)
