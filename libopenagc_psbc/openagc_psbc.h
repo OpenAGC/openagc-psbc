@@ -22,7 +22,7 @@ extern "C" {
 /* Bump when a compiler change can alter a serialized executable artifact
  * without changing the callable API. Pipeline-cache consumers must reject a
  * payload from a different artifact version. */
-#define OPENAGC_PSBC_ARTIFACT_VERSION 1u
+#define OPENAGC_PSBC_ARTIFACT_VERSION 2u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_SETS 8u
 #define OPENAGC_PSBC_MAX_DESCRIPTOR_BINDINGS \
     AGC_SHADER_MAX_DESCRIPTOR_BINDINGS
@@ -43,9 +43,10 @@ typedef enum OpenAgcPsbcResult {
     OPENAGC_PSBC_ERROR_INTERNAL
 } OpenAgcPsbcResult;
 
-/* Parallel compilation is the normal path. A build can opt into the
- * serialized fallback when a platform-specific compiler integration proves
- * unsafe under concurrent Mesa/ACO work. */
+/* Compilation is serialized by default because Mesa/ACO's complete global
+ * state has not been qualified for concurrent Prospero use. Experimental
+ * builds may opt into parallel compilation and advertise this capability only
+ * after platform hardware qualification. */
 #define OPENAGC_PSBC_CAPABILITY_PARALLEL_COMPILE (UINT32_C(1) << 0)
 
 typedef struct OpenAgcPsbcCompileTelemetry {
@@ -228,9 +229,9 @@ typedef struct OpenAgcPsbcOutput {
 /*
  * Compiles one pipeline-contextualized SPIR-V stage. The function is safe to
  * call concurrently and normal builds compile concurrently. A platform build
- * may explicitly enable serialized compilation when its Mesa/ACO integration
- * has demonstrated that concurrent work is unsafe; query capabilities to
- * distinguish that fallback.
+ * serializes compilation unless an experimental build has explicitly enabled
+ * and qualified concurrent Mesa/ACO work; query capabilities to distinguish
+ * that opt-in path.
  *
  * On every return with a non-NULL output, output is initialized.  A successful
  * result owns shader.data and, when present, front_shader.data.  The optional

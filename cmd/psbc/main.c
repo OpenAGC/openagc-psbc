@@ -49,7 +49,7 @@ typedef struct CompilerErrorTrap {
 
 static _Thread_local CompilerErrorTrap* current_error_trap;
 #ifndef OPENAGC_PSBC_SERIALIZE_COMPILE
-#define OPENAGC_PSBC_SERIALIZE_COMPILE 0
+#define OPENAGC_PSBC_SERIALIZE_COMPILE 1
 #endif
 #if OPENAGC_PSBC_SERIALIZE_COMPILE
 static pthread_mutex_t compiler_mutex = PTHREAD_MUTEX_INITIALIZER;

@@ -49,6 +49,10 @@ compiler output, distinct from the call-level PSBC API version. Consumers that
 persist generated shader bytes must record it with the OpenAGC reflection and
 runtime identity, and the compiler must bump it whenever a code-generation or
 serialized-artifact change makes an older output unsafe to replay.
+Version 2 invalidates artifacts produced while concurrent runtime compilation
+was enabled: host tests did not qualify Mesa/ACO's shared compiler state for
+Prospero, and restoring serialized compilation cannot make already-persisted
+version-1 output trustworthy.
 
 For shader resources, pass the declared pipeline layout to the file compiler:
 `--descriptor-binding SET:BIND:TYPE:COUNT` (where `TYPE` is one of
@@ -275,15 +279,15 @@ counts, primitive mode, and tess-factor reads; consumers combine those values
 with OpenAGC's typed offchip-layout builder instead of using fixture-specific
 packed constants.
 
-The runtime entry point is thread-safe and compiles concurrently by default.
-Mesa's shared type cache already protects its mutable state internally, while
-PSBC keeps fatal-error recovery in thread-local storage and all pipeline
-layout/compiler state per call. `openagcPsbcGetCapabilities()` reports
-`OPENAGC_PSBC_CAPABILITY_PARALLEL_COMPILE`, and
-`openagcPsbcGetCompileTelemetry()` exposes total, active, and peak concurrent
-work for a qualified load-time report. A build may define
-`OPENAGC_PSBC_SERIALIZE_COMPILE=1` as a conservative fallback only after a
-specific platform/compiler integration proves unsafe under concurrent work.
+The runtime entry point serializes Mesa/ACO compilation by default. Host-only
+stress tests did not qualify the complete native Prospero integration, and
+concurrent Eden pipeline workers produced deterministic first-present memory
+corruption on hardware. `openagcPsbcGetCapabilities()` therefore omits
+`OPENAGC_PSBC_CAPABILITY_PARALLEL_COMPILE` in normal builds, while
+`openagcPsbcGetCompileTelemetry()` exposes total, active, and peak work for
+verification. An experimental build may define
+`OPENAGC_PSBC_SERIALIZE_COMPILE=0` only for a separate hardware qualification;
+it must not be promoted from host stress results alone.
 Input buffers need to remain valid only for the duration of the call, and the
 output is initialized on both success and failure.
 
