@@ -25,7 +25,7 @@ The compiler has two outputs with different roles:
   validate and create native `AgcShader`, `AgcGraphicsPipeline`, and
   `AgcComputePipeline` objects.
 
-The native OpenAGC runtime described in `../OpenAGC/PLAN.md` consumes this
+The native OpenAGC runtime consumes this
 contract for shader and pipeline creation. Ordinary applications should create
 OpenAGC shaders and pipelines instead of calling compiler-specific APIs and
 manually translating the result into PM4 state. Vulkan-PS5 remains a
@@ -408,7 +408,7 @@ You need:
 - A C++17 compiler (clang++/g++)
 - GNU Make
 - Python 3 with py3-mako and py3-yaml packages
-- [openagc](../openagc) headers (for the AGC shader record format types)
+- openagc headers (for the AGC shader record format types)
 - Mesa 26.2.0 sources vendored directly in `src/`
 
 ### Build steps
